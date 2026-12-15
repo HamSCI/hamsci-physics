@@ -197,3 +197,17 @@ sftp_user = "{station_id}"
 name = "psws-grape-sftp:pswsnetwork.eng.ua.edu:{station_id}"
 [hs_uploader.pipeline.identity]
 station_id = "{station_id}"
+
+# ---------------------------------------------------------------------------
+# Identity keys (CLIENT-CONTRACT §14.7).  `smd config reconcile` keeps these
+# keys in step with the station identity (site-profile.toml and
+# coordination.toml) after a move or a wizard re-run.  Keep this block the
+# same as sigmond's FALLBACK table in lib/sigmond/client_identity.py.
+# ---------------------------------------------------------------------------
+
+[[contract.identity]]
+file    = "/etc/hamsci-physics/config.toml"
+restart = ["hamsci-physics-fusion.service"]
+[contract.identity.keys]
+"station.callsign"    = "call"
+"station.grid_square" = "grid"
