@@ -68,7 +68,7 @@ class TestDataclasses:
 @pytest.fixture
 def detector():
     """Detector at AC0G location used elsewhere in the project."""
-    return TIDDetector(receiver_lat=38.918461, receiver_lon=-92.127974)
+    return TIDDetector(receiver_lat=38.9375, receiver_lon=-92.125)
 
 
 class TestConstruction:
