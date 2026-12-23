@@ -291,7 +291,7 @@ def main(argv: Optional[list] = None) -> int:
     # BiasRefresher thread fetches them right after start (and every 6 h until it
     # succeeds); --download-only fetches them in the foreground.
     dcb_data = {}
-    downloader = CDDISDownloader() if enabled or args.download_only else None
+    downloader = CDDISDownloader()
     bias_mirror = gnss_cfg.get("bias_mirror_url") or None
     if args.download_only:
         dcb_data = load_bias_data(downloader, bias_mirror)
@@ -325,7 +325,7 @@ def main(argv: Optional[list] = None) -> int:
     else:
         logger.info(f"Receiver DCB at start: {rx_dcb_start:.3f} m (saved for {rx_source_id})")
     bias_refresher = (BiasRefresher(lambda: load_bias_data(downloader, bias_mirror), have=False,
-                                    now=None, background=True) if enabled else None)
+                                    now=None, background=True))
 
     # Startup self-test: catch physics regressions before entering main loop
     from hamsci_physics.gnss.gnss_tec import _MODULE_VERSION
@@ -373,7 +373,7 @@ def main(argv: Optional[list] = None) -> int:
                 product_level='L3',
                 product_name='gnss_vtec',
                 channel='GNSS',
-                processing_version='1.0.0',
+                processing_version='2.0.0',
                 storage_config=config['storage'],
             )
             logger.info(f"✓ HDF5 writer initialized successfully: {output_dir}")

@@ -299,3 +299,14 @@ def test_one_cycle_slip_across_a_short_gap_is_caught():
     sky.amb['G05'] += C / FREQ_GPS_L1
     res = sky.run(an, 60, 140)
     assert res['G05']['vtec_u'] == pytest.approx(10.0, abs=0.05)
+
+
+def test_a_saved_value_is_replaced_only_by_a_full_day():
+    """After a restart, a saved receiver DCB must not give way to a 4 h estimate that may
+    follow one afternoon's gradients (fix-round review, N1)."""
+    sky = Sky(SIX, vtec=10.0, rx_dcb_m=-8.0 * M_PER_TECU)
+    an = GNSSTECAnalyzer(dcb_data=ZERO_BIASES, rx_dcb_meters=-7.0 * M_PER_TECU, rx_dcb_known=True)
+    sky.run(an, 0, 6 * 3600, dt=10)
+    assert an.rx_dcb_meters == -7.0 * M_PER_TECU
+    sky.run(an, 6 * 3600, 25 * 3600, dt=30)
+    assert an.rx_dcb_meters == pytest.approx(-8.0 * M_PER_TECU, abs=0.2 * M_PER_TECU)

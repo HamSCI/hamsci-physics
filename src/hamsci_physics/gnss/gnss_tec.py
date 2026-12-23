@@ -358,7 +358,10 @@ class GNSSTECAnalyzer:
         if len(self._rx_samples) < 2:
             return None
         span = self._rx_samples[-1][0] - self._rx_samples[0][0]
-        if span < self.rx_min_span_s:
+        # A value saved from an earlier run gives way only to a near-full window: a
+        # short one after a restart may follow a single afternoon's gradients.
+        need = 0.9 * self.rx_window_s if self._rx_dcb_known else self.rx_min_span_s
+        if span < need:
             return None
         denom = K * (1.0 / FREQ_GPS_L1 ** 2 - 1.0 / FREQ_GPS_L2 ** 2)
         num = den = 0.0
