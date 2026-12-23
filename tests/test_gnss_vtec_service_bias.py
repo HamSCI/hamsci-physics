@@ -97,3 +97,14 @@ def test_a_failed_refresh_keeps_the_biases_in_use():
     r = vs.BiasRefresher(lambda: {}, have=True, now=0.0)
     r.maybe(an, now=48 * 3600)
     assert an.got is None
+
+
+def test_load_bias_data_passes_the_configured_mirror():
+    seen = {}
+
+    class D:
+        def download_latest_rapid_dcb(self, mirror_url=None):
+            seen['mirror'] = mirror_url
+            return None
+    assert vs.load_bias_data(D(), mirror_url='https://wd30.example/gnss-products/') == {}
+    assert seen['mirror'] == 'https://wd30.example/gnss-products/'

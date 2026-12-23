@@ -220,9 +220,10 @@ class BiasRefresher:
         self._thread.start()
 
 
-def load_bias_data(downloader) -> dict:
-    """Download and parse the latest satellite bias file; {} when none could be had."""
-    path = downloader.download_latest_rapid_dcb()
+def load_bias_data(downloader, mirror_url=None) -> dict:
+    """Download and parse the latest satellite bias file; {} when none could be had.
+    mirror_url ([gnss_vtec] bias_mirror_url) wins over $GNSS_BIAS_MIRROR_URL."""
+    path = downloader.download_latest_rapid_dcb(mirror_url=mirror_url)
     if not path:
         return {}
     return downloader.parse_biases(path) or {}
@@ -278,7 +279,8 @@ def main(argv: Optional[list] = None) -> int:
     if enabled:
         logger.info("GNSS VTEC enabled - initializing CDDIS Downloader for DCB corrections...")
         downloader = CDDISDownloader()
-        dcb_data = load_bias_data(downloader)
+        bias_mirror = gnss_cfg.get("bias_mirror_url") or None
+        dcb_data = load_bias_data(downloader, bias_mirror)
         if not dcb_data:
             # Each satellite's STEC is then off by its bias (C1C-C2L sd ~5 ns, up to
             # +-26 TECU); the service retries every 6 h (BiasRefresher).
@@ -311,7 +313,7 @@ def main(argv: Optional[list] = None) -> int:
     analyzer = GNSSTECAnalyzer(dcb_data, rx_dcb_meters=rx_dcb_start)
     rx_dcb_saved = rx_dcb_start
     logger.info(f"Receiver DCB at start: {rx_dcb_start:.3f} m (saved value for {rx_source_id})")
-    bias_refresher = (BiasRefresher(lambda: load_bias_data(downloader), have=bool(dcb_data),
+    bias_refresher = (BiasRefresher(lambda: load_bias_data(downloader, bias_mirror), have=bool(dcb_data),
                                     now=time.time(), background=True) if enabled else None)
 
     # Startup self-test: catch physics regressions before entering main loop
