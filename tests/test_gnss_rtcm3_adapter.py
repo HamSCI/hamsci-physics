@@ -386,3 +386,10 @@ def test_adapter_drops_a_stray_preamble_in_nmea():
     ad = RTCM3Adapter(BroadcastEphemeris())
     assert _returns_within(lambda: list(ad.process_data(NMEA_STRAY))) == []
     assert ad.buffer == b''
+
+
+def test_measurements_say_code_and_phase_valid(ephem):
+    """The adapter emits only cells with both code and phase valid, and says so in
+    UBX terms (trkStat bits 0 and 1): the analyzer drops a signal whose bits are clear."""
+    raw = [p for c, m, p in _run(ephem)[1] if (c, m) == (2, 0x15)]
+    assert raw and all(x['trkStat'] & 0x03 == 0x03 for p in raw for x in p['measurements'])
