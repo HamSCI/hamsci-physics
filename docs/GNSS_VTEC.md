@@ -239,7 +239,7 @@ healthy RTCM start reads:
 ```
 Receiver speaks RTCM3: observations from MSM/1004, elevations from broadcast ephemeris + RTCM 1005
 BRDC: 362 healthy GPS ephemerides in memory
-Rx DCB estimated: 1.869 m (6.2 ns), ...
+Receiver DCB at start: -0.840 m (saved value for tcp:...)
 VTEC: 14.79 TECU (Sats: 5)
 ```
 
@@ -262,7 +262,7 @@ reads `Receiver speaks UBX (RXM-RAWX + NAV-SAT)` instead, with no `BRDC` line.
 | log: `... no ephemeris for G[...]` | the BRDC download failed | the station needs internet (§4); look for `BRDC fetch failed` lines |
 | the unit never starts | no `/etc/hamsci-physics/gnss-vtec.toml` | write the file (§5) and restart the unit |
 | unit killed with `Watchdog timeout`, repeatedly | a silent or refusing box, on a build before the sliced wait | update hamsci-physics; the service waits in slices that pet the watchdog |
-| `Failed to download DCB file ... Earthdata` at start | no NASA Earthdata login for satellite biases | harmless: VTEC runs with satellite biases taken as zero, so absolute values carry a few TECU of bias. Optional: [NASA_EARTHDATA_SETUP.md](NASA_EARTHDATA_SETUP.md) |
+| `No satellite bias file` at start | no NASA Earthdata login for satellite biases, and no `GNSS_BIAS_MIRROR_URL` | not harmless: each satellite's slant TEC then carries its own code bias (up to about ±26 TECU), the average steps whenever a satellite rises or sets, and the receiver-bias estimate cannot settle. Set `GNSS_BIAS_MIRROR_URL` to the fleet mirror, or install a login ([NASA_EARTHDATA_SETUP.md](NASA_EARTHDATA_SETUP.md)). The service retries every 6 h |
 
 When you read a box's status page, the address of the connected client is the
 *station's*, not the box's.
@@ -271,16 +271,33 @@ When you read a box's status page, the address of the connected client is the
 
 ## 8. What the numbers are
 
-The service levels carrier phase to code, per satellite. It maps slant TEC to
-vertical with a single-layer ionosphere at 350 km. It estimates the receiver's
-own inter-frequency bias once, from the first epoch with four satellites above
-20 degrees, using the floor that true VTEC cannot fall below 2 TECU. Without
-NASA's satellite bias file it takes each satellite's bias as zero. The result
-tracks the ionosphere's changes well and its absolute level to within a few
-TECU. That fits comparing against HF TEC and watching disturbances. It does not
-fit calibrating other instruments.
+The service levels carrier phase to code over each continuous arc of each
+satellite, weighting each sample by sin² of its elevation. An arc ends when the
+receiver reports lost lock or invalid phase, when the half-cycle state changes,
+after a gap of more than 30 s, or when the geometry-free phase jumps (a
+one-cycle L1 slip moves it 0.19 m). A new arc reports after 10 samples.
+
+It maps slant TEC to vertical with a single-layer ionosphere at 350 km and
+averages the satellites above 20 degrees after a symmetric outlier gate (median
+± the larger of 5 TECU and 4 robust standard deviations).
+
+Two code biases matter. Each satellite's comes from the CAS rapid bias file,
+through the fleet mirror (`GNSS_BIAS_MIRROR_URL`) or CDDIS with an Earthdata
+login; the service retries every 6 h while it has none and refreshes daily. The
+receiver's own bias comes from the data: every hour the service picks the value
+that makes simultaneous satellites agree best over the last 6 h (a wrong value
+adds B/m(e), which differs with elevation). It needs 2 h of data first and
+starts from the value saved in `data/dcb/rx_dcb.json` (key: the receiver's
+address). Large horizontal TEC gradients bias this estimate a little.
+
+A 2026-12-23 review against Madrigal's GNSS TEC maps found the earlier version
+7.5-10 TECU high on B4 and ND: no satellite biases, a one-sided, one-epoch
+receiver-bias guess, a sign error in the bias chain, one-sided culling, and a
+100 s smoother in place of arc leveling. This version fixes those. Compare a
+few nights against Madrigal before trusting absolute values.
 
 Code: `src/hamsci_physics/gnss/` (`vtec_service.py`, `gnss_tec.py` the analyzer,
 `ubx_parser.py`, `rtcm3_adapter.py`, `broadcast_ephemeris.py`,
 `brdc_fetcher.py`). Tests: `tests/test_gnss_rtcm3_adapter.py`,
-`tests/test_gnss_vtec_service.py`.
+`tests/test_gnss_vtec_service.py`, `tests/test_gnss_tec_bias.py`,
+`tests/test_gnss_vtec_service_bias.py`, `tests/test_cddis_bias_download.py`.
