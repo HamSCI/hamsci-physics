@@ -43,7 +43,8 @@ enabled          = true
 enabled          = true
 # Directory of IONEX global ionosphere maps (IGS/CODE).  The fusion service
 # reads them as the dTEC anchor when no calibrated GNSS VTEC exists.  An empty
-# string turns the map anchor off.  The L2_iono_tec_check product reads the same maps.
+# string turns the map anchor off.  The L2_iono_tec_check product reads the
+# same maps.
 # gim_dir        = "/var/lib/timestd/ionex"
 
 [storage]

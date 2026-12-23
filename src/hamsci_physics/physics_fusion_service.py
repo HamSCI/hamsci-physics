@@ -51,7 +51,11 @@ except ImportError:
         tomllib = None
 
 from hamsci_dsp.geometry import great_circle_km, midpoint
-from hamsci_dsp.ionosphere.gim import GimStore, GimValue
+try:
+    from hamsci_dsp.ionosphere.gim import GimStore, GimValue
+except ImportError:      # hamsci-dsp older than 0.21.0: no map anchor, no check
+    GimStore = None      # type: ignore[assignment,misc]
+    GimValue = None      # type: ignore[assignment,misc]
 from hamsci_dsp.stations import BUILTIN_CATALOG as _CATALOG
 
 from hamsci_dsp.propagation.tec_estimator import TECEstimator, TECResult
@@ -134,14 +138,30 @@ class PhysicsFusionService:
             self.gnss_vtec_dir = self.data_root / 'data' / 'gnss_vtec'
         # Global ionosphere maps (IGS/CODE IONEX), the dTEC anchor between
         # calibrated GNSS and group delay.  None disables the map.
-        self.gim_store = GimStore(Path(gim_dir)) if gim_dir else None
+        # Older hamsci-dsp has no GimStore: run without the map and the check.
+        self.gim_store = None
+        if gim_dir:
+            if GimStore is None:
+                logger.warning("hamsci-dsp has no ionosphere.gim (need >=0.21.0); "
+                               "running without the map anchor and timing check")
+            else:
+                self.gim_store = GimStore(Path(gim_dir))
         # _gnss_vtec_cache removed — _read_gnss_vtec() now does tail-reads
         # instead of caching the entire daily file in memory.
 
         # Receiver coordinates — used for IPP computation and elevation geometry.
         # Default to EM38ww (Columbia, MO) if not provided.
+        # The IPP code keeps its old EM38ww default.  The map anchor and the
+        # timing check never use it: without real coordinates they stay off.
+        coords_known = receiver_lat is not None and receiver_lon is not None
         self.receiver_lat = receiver_lat if receiver_lat is not None else 38.92
         self.receiver_lon = receiver_lon if receiver_lon is not None else -92.13
+        if not coords_known:
+            if self.gim_store is not None:
+                logger.warning("No receiver coordinates ([station] latitude/"
+                               "longitude or grid_square); map anchor and timing "
+                               "check disabled")
+            self.gim_store = None
         logger.info(
             f"Receiver location: {self.receiver_lat:.4f}°N {self.receiver_lon:.4f}°E"
         )
@@ -341,8 +361,10 @@ class PhysicsFusionService:
         self.receiver_id = receiver_id or 'unknown'
         self._heard_channels: List[Tuple[str, float]] = []
         self._tec_check = None
-        self._tec_check_unavailable = False
-        self._tec_check_service_logged = False
+        # Disabled for good: no coordinates, or no map module.  A failed
+        # build is not permanent; see _tec_check_retry_at.
+        self._tec_check_unavailable = not coords_known or GimStore is None
+        self._tec_check_retry_at = 0.0
 
         logger.info(f"PhysicsFusionService initialized with {len(self.channels)} channels")
 
@@ -1036,10 +1058,10 @@ class PhysicsFusionService:
         from hamsci_dsp.propagation.model import HFPropagationModel
         from .iono_tec_check import IonoTecCheck
 
-        check_dir = self.data_root / 'phase2' / 'science' / 'iono_tec_check'
-        check_dir.mkdir(parents=True, exist_ok=True)
+        # The SQLite writer keeps its rows in the shared db; output_dir only
+        # needs to exist, so reuse the service's own directory.
         writer = make_data_product_writer(
-            output_dir=check_dir,
+            output_dir=self.output_dir,
             product_level='L2',
             product_name='iono_tec_check',
             channel='AGGREGATED',
@@ -1055,18 +1077,12 @@ class PhysicsFusionService:
                 if not service._timed_write_batch(writer, rows, 'iono_tec_check'):
                     raise RuntimeError('iono_tec_check write failed')
 
-        # Same WAM-IPE and GIRO sources as the timing processes.  start() is
-        # a no-op when the singleton already runs.  Without it the model
-        # falls back to its climatology, so the check still runs.
-        try:
-            from hamsci_dsp.ionosphere.data_service import IonoDataService
-            IonoDataService.get_instance().start()
-        except Exception as exc:
-            if not self._tec_check_service_logged:
-                self._tec_check_service_logged = True
-                logger.warning(f"IonoDataService did not start; the timing "
-                               f"check uses the model fallback: {exc}")
-
+        # Do NOT start IonoDataService here.  hf-timestd's timing processes
+        # never start the library singleton (they start their own shim), so
+        # the singleton HFPropagationModel consults there stays unstarted and
+        # the delay uses the IRI/climatology Chapman profile.  The check must
+        # log the profile the delay used; starting the singleton here (GIRO
+        # on) would make the check's profiles differ from the delay's.
         model = HFPropagationModel(self.receiver_lat, self.receiver_lon,
                                    enable_realtime=True)
         return IonoTecCheck(
@@ -1083,12 +1099,18 @@ class PhysicsFusionService:
             if self._tec_check is None:
                 if not self._heard_channels:
                     return 0          # nothing heard yet; build when there is
-                self._tec_check = self._build_tec_check()
+                if self._clock() < self._tec_check_retry_at:
+                    return 0          # a build failed lately; try hourly
+                try:
+                    self._tec_check = self._build_tec_check()
+                except Exception as exc:
+                    self._tec_check_retry_at = self._clock() + 3600.0
+                    logger.warning(f"Timing check build failed; retry in 1 h: {exc}")
+                    return 0
             if self._tec_check.due(now):
-                return self._tec_check.run_once(now)
+                return self._tec_check.run_once(now, on_progress=self._pet_watchdog)
         except Exception as exc:
-            logger.warning(f"Timing check unavailable: {exc}")
-            self._tec_check_unavailable = True
+            logger.warning(f"Timing check failed: {exc}")
         return 0
 
     def _get_iono_model(self):
@@ -2115,7 +2137,8 @@ class PhysicsFusionService:
 
 def _load_receiver_coords(config_path: str) -> tuple:
     """
-    Read receiver lat/lon from the timestd config toml.
+    Read receiver lat/lon from the timestd config toml: [station]
+    latitude/longitude, else the centre of [station] grid_square.
     Returns (lat, lon) or (None, None) if unavailable.
     """
     if tomllib is None:
@@ -2128,6 +2151,10 @@ def _load_receiver_coords(config_path: str) -> tuple:
         lon = station.get('longitude')
         if lat is not None and lon is not None:
             return float(lat), float(lon)
+        grid = station.get('grid_square')
+        if grid:
+            from hamsci_dsp.geometry import grid_to_latlon
+            return grid_to_latlon(str(grid))
     except Exception as e:
         logger.warning(f"Could not read receiver coords from {config_path}: {e}")
     return None, None

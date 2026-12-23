@@ -74,8 +74,13 @@ class IonoTecCheck:
         """True when ``now`` falls in a 10-minute bucket not yet run."""
         return self._last_bucket is None or self._bucket(now) != self._last_bucket
 
-    def rows(self, now: datetime) -> List[dict]:
-        """One row per feasible mode of each channel; failures skip a channel."""
+    def rows(self, now: datetime,
+             on_progress: Optional[Callable[[], None]] = None) -> List[dict]:
+        """One row per feasible mode of each channel; failures skip a channel.
+
+        ``on_progress`` runs after each channel (the service pets its
+        systemd watchdog through it).
+        """
         now = _utc(now)
         stamp = datetime.fromtimestamp(
             self._bucket(now) * self.PERIOD_S, tz=timezone.utc
@@ -86,6 +91,11 @@ class IonoTecCheck:
                 out.extend(self._channel_rows(stamp, now, tx, float(mhz)))
             except Exception as exc:
                 logger.warning(f"tec check: skipped {tx} {mhz} MHz: {exc}")
+            if on_progress is not None:
+                try:
+                    on_progress()
+                except Exception:
+                    pass
         return out
 
     def _channel_rows(self, stamp: str, now: datetime,
@@ -122,11 +132,12 @@ class IonoTecCheck:
             rows.append(row)
         return rows
 
-    def run_once(self, now: datetime) -> int:
+    def run_once(self, now: datetime,
+                 on_progress: Optional[Callable[[], None]] = None) -> int:
         """Write this bucket's rows.  Returns the count; never raises."""
         try:
             self._last_bucket = self._bucket(now)   # mark first: no retry storm
-            rows = self.rows(now)
+            rows = self.rows(now, on_progress)
             if not rows:
                 return 0
             flags: Dict[str, int] = {}

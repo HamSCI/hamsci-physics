@@ -286,7 +286,7 @@ def test_service_runs_check_once_per_bucket(tmp_path, fakes):
     assert svc._run_tec_check(T) == 1
     assert svc._run_tec_check(T.replace(minute=5)) == 0       # same bucket
     assert svc._run_tec_check(T.replace(minute=10)) == 1
-    assert fakes == [1]                                       # one start call
+    assert fakes == []                                        # never started
     n = sqlite3.connect(tmp_path / "t.db").execute(
         "SELECT count(*), min(receiver) FROM L2_iono_tec_check").fetchone()
     assert n == (2, "AC0G-B4")
@@ -297,17 +297,11 @@ def test_service_waits_for_heard_channels(tmp_path, fakes):
     assert svc._run_tec_check(T) == 0 and svc._tec_check is None
 
 
-def test_service_check_survives_iono_service_failure(tmp_path, monkeypatch, fakes):
-    import hamsci_dsp.ionosphere.data_service as ds
-
-    class Broken:
-        @classmethod
-        def get_instance(cls, *a, **k):
-            raise RuntimeError("no network")
-    monkeypatch.setattr(ds, "IonoDataService", Broken)
+def test_build_tec_check_does_not_start_iono_service(tmp_path, fakes):
+    """Timing processes never start the library singleton; neither may we."""
     svc = _service(tmp_path)
-    svc._heard_channels = [("WWV", 10.0)]
-    assert svc._run_tec_check(T) == 1
+    svc._build_tec_check()
+    assert fakes == []
 
 
 def test_service_check_never_raises_when_build_fails(tmp_path, monkeypatch, fakes):
@@ -319,3 +313,116 @@ def test_service_check_never_raises_when_build_fails(tmp_path, monkeypatch, fake
     svc = _service(tmp_path)
     svc._heard_channels = [("WWV", 10.0)]
     assert svc._run_tec_check(T) == 0
+
+
+def test_build_failure_retries_hourly_not_forever(tmp_path, monkeypatch, fakes):
+    import hamsci_dsp.propagation.model as pm
+    from hamsci_physics.physics_fusion_service import PhysicsFusionService
+    now = [1000.0]
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("model init")
+    monkeypatch.setattr(pm, "HFPropagationModel", boom)
+    svc = PhysicsFusionService(
+        data_root=tmp_path, output_dir=tmp_path / "out",
+        receiver_lat=RX[1], receiver_lon=RX[2], receiver_id="AC0G-B4",
+        storage_config={"sqlite_path": str(tmp_path / "t.db")},
+        gim_dir=tmp_path / "absent", clock=lambda: now[0])
+    svc._heard_channels = [("WWV", 10.0)]
+    assert svc._run_tec_check(T) == 0 and len(calls) == 1
+    now[0] += 1800
+    svc._run_tec_check(T)
+    assert len(calls) == 1                          # still inside the hour
+    now[0] += 1900
+    svc._run_tec_check(T)
+    assert len(calls) == 2                          # retried after an hour
+
+
+def test_run_once_reports_progress_per_channel():
+    ticks = []
+    chk = IonoTecCheck("RX", RX[1], RX[2],
+                       lambda: [("WWV", 10.0), ("WWV", 15.0)],
+                       FakeModel([arrival("1F2", (40.0, -100.0))]), None,
+                       ListWriter())
+    chk.run_once(T, on_progress=lambda: ticks.append(1))
+    assert len(ticks) == 2
+
+
+def test_service_pets_watchdog_during_check(tmp_path, fakes):
+    svc = _service(tmp_path)
+    svc._heard_channels = [("WWV", 10.0), ("WWV", 15.0)]
+    pets = []
+    svc._pet_watchdog = lambda: pets.append(1)
+    assert svc._run_tec_check(T) == 2
+    assert len(pets) == 2
+
+
+def test_no_coordinates_disables_gim_and_check(tmp_path, fakes):
+    from hamsci_physics.physics_fusion_service import PhysicsFusionService
+    gim = tmp_path / "ionex"
+    gim.mkdir()
+    svc = PhysicsFusionService(
+        data_root=tmp_path, output_dir=tmp_path / "out",
+        storage_config={"sqlite_path": str(tmp_path / "t.db")}, gim_dir=gim)
+    assert svc.gim_store is None
+    svc._heard_channels = [("WWV", 10.0)]
+    assert svc._run_tec_check(T) == 0 and svc._tec_check is None
+
+
+def test_explicit_coordinates_keep_gim_and_check(tmp_path, fakes):
+    from hamsci_physics.physics_fusion_service import PhysicsFusionService
+    gim = tmp_path / "ionex"
+    gim.mkdir()
+    svc = PhysicsFusionService(
+        data_root=tmp_path, output_dir=tmp_path / "out",
+        receiver_lat=RX[1], receiver_lon=RX[2],
+        storage_config={"sqlite_path": str(tmp_path / "t.db")}, gim_dir=gim)
+    assert svc.gim_store is not None and not svc._tec_check_unavailable
+
+
+def test_load_receiver_coords_from_grid_square(tmp_path):
+    from hamsci_physics.physics_fusion_service import _load_receiver_coords
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('[station]\ncallsign = "X"\ngrid_square = "EM38ww"\n')
+    lat, lon = _load_receiver_coords(str(cfg))
+    from hamsci_dsp.geometry import grid_to_latlon
+    assert (lat, lon) == grid_to_latlon("EM38ww") == (38.9375, -92.125)
+    assert abs(lat - 38.94) < 0.1 and abs(lon + 92.13) < 0.1
+
+
+def test_load_receiver_coords_explicit_wins_over_grid(tmp_path):
+    from hamsci_physics.physics_fusion_service import _load_receiver_coords
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('[station]\nlatitude = 10.5\nlongitude = 20.5\n'
+                   'grid_square = "EM38ww"\n')
+    assert _load_receiver_coords(str(cfg)) == (10.5, 20.5)
+
+
+def test_load_receiver_coords_none_without_either(tmp_path):
+    from hamsci_physics.physics_fusion_service import _load_receiver_coords
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('[station]\ncallsign = "X"\n')
+    assert _load_receiver_coords(str(cfg)) == (None, None)
+
+
+def test_service_runs_without_gim_module(tmp_path, monkeypatch):
+    import importlib
+    import sys
+    import hamsci_physics.physics_fusion_service as pfs
+    monkeypatch.setitem(sys.modules, "hamsci_dsp.ionosphere.gim", None)
+    try:
+        mod = importlib.reload(pfs)
+        assert mod.GimStore is None
+        svc = mod.PhysicsFusionService(
+            data_root=tmp_path, output_dir=tmp_path / "out",
+            receiver_lat=RX[1], receiver_lon=RX[2],
+            storage_config={"sqlite_path": str(tmp_path / "t.db")},
+            gim_dir=tmp_path)
+        assert svc.gim_store is None
+        svc._heard_channels = [("WWV", 10.0)]
+        assert svc._run_tec_check(T) == 0
+    finally:
+        monkeypatch.undo()
+        importlib.reload(pfs)
