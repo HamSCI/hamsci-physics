@@ -50,7 +50,9 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-from hamsci_dsp.geometry import great_circle_km
+from hamsci_dsp.geometry import great_circle_km, midpoint
+from hamsci_dsp.ionosphere.gim import GimStore, GimValue
+from hamsci_dsp.stations import BUILTIN_CATALOG as _CATALOG
 
 from hamsci_dsp.propagation.tec_estimator import TECEstimator, TECResult
 from hamsci_dsp.propagation.carrier_tec import CarrierTECEstimator
@@ -77,6 +79,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Transmitter coordinates (lat, lon) from the one station catalogue.  The dTEC
+# anchor reads the global map at each path's midpoint; the IPP code below keeps
+# its own narrower set.  All catalogue stations, retired ones included: CHU
+# ceased transmitting, but archived tick data still names it.
+TRANSMITTER_COORDS: Dict[str, Tuple[float, float]] = {
+    st.name: tuple(st.coordinates) for st in _CATALOG.stations
+}
+
+# The transmitters whose group-delay TEC feeds the IPP / VTEC mapping.
+_IPP_TRANSMITTERS = ('WWV', 'WWVH', 'BPM')
+
 # Climatological F2 reflection height (km) used only when the ionospheric
 # model is unavailable (P-M22 fallback).
 _F2_FALLBACK_HEIGHT_KM = 300.0
@@ -99,6 +112,7 @@ class PhysicsFusionService:
         gnss_vtec_dir: Optional[Path] = None,
         storage_config: Optional[Dict] = None,
         clock: Callable[[], float] = time.monotonic,
+        gim_dir: Optional[Path] = Path("/var/lib/timestd/ionex"),
     ):
         self.data_root = Path(data_root)
         # Monotonic clock for the rediscovery and starvation timers.  Tests
@@ -117,6 +131,9 @@ class PhysicsFusionService:
             self.gnss_vtec_dir = Path(gnss_vtec_dir)
         else:
             self.gnss_vtec_dir = self.data_root / 'data' / 'gnss_vtec'
+        # Global ionosphere maps (IGS/CODE IONEX), the dTEC anchor between
+        # calibrated GNSS and group delay.  None disables the map.
+        self.gim_store = GimStore(Path(gim_dir)) if gim_dir else None
         # _gnss_vtec_cache removed — _read_gnss_vtec() now does tail-reads
         # instead of caching the entire daily file in memory.
 
@@ -1042,10 +1059,9 @@ class PhysicsFusionService:
         # Station coordinates — from the ONE catalogue.  These were rounded
         # to two decimals locally, up to 0.9 km out, and are used to place
         # ionospheric pierce points at the path midpoint.
-        from hamsci_dsp.stations import BUILTIN_CATALOG as _CATALOG
         STATION_COORDS = {
-            st.name: st.coordinates for st in _CATALOG.active_stations()
-            if st.name in ('WWV', 'WWVH', 'BPM')
+            name: coords for name, coords in TRANSMITTER_COORDS.items()
+            if name in _IPP_TRANSMITTERS
         }
         
         ipp_list = []
@@ -1266,11 +1282,13 @@ class PhysicsFusionService:
 
         return result
 
-    def _read_gnss_vtec(self, epoch: float) -> Optional[float]:
+    def _read_gnss_vtec(self, epoch: float) -> Optional[Tuple[float, bool]]:
         """
         Read the nearest GNSS overhead VTEC measurement for a given epoch.
 
-        Returns VTEC in TECU, or None if no data is available within ±120 s.
+        Returns (VTEC in TECU, calibrated), or None if no data is available
+        within ±120 s.  ``calibrated`` is the row's ``dcb_corrected`` flag;
+        a table written before that column existed counts as uncalibrated.
         Reads from L3_gnss_vtec via the SQLite reader (Phase 4 cutover):
         the indexed (channel, timestamp_utc) range query is cheap, so the
         old TAIL_ROWS / per-cycle file-tail trick is no longer needed.
@@ -1314,6 +1332,7 @@ class PhysicsFusionService:
 
         # Find the row whose unix_timestamp is nearest to the target epoch.
         best_vtec = None
+        best_cal = False
         best_dt = 121.0  # just above the ±120 s threshold
         for row in rows:
             ts = row.get('unix_timestamp')
@@ -1332,11 +1351,56 @@ class PhysicsFusionService:
                     best_vtec = float(vtec)
                 except (TypeError, ValueError):
                     continue
+                best_cal = bool(row.get('dcb_corrected', False))
                 best_dt = dt_sec
 
         if best_vtec is not None and 0 < best_vtec <= 200:
-            return best_vtec
+            return best_vtec, best_cal
         return None
+
+    @staticmethod
+    def _gd_usable(result: Optional[TECResult]) -> bool:
+        """A group-delay TEC good enough to anchor (confidence and range)."""
+        return (result is not None and result.confidence >= 0.5
+                and 0 < result.tec_u <= 200)
+
+    @staticmethod
+    def _choose_anchor(
+        station: str,
+        vtec_cal: Optional[Tuple[float, bool]],
+        gim: Optional[GimValue],
+        gd: Optional[TECResult],
+    ) -> Tuple[Optional[float], str, Optional[float], Optional[str], Optional[float]]:
+        """Pick one dTEC anchor for a station's path.
+
+        Order: calibrated GNSS VTEC, the global map at the path midpoint,
+        group-delay TEC, then none.  An uncalibrated GNSS row counts as
+        absent.  Returns (tec, status, sigma, product, age_h); product and
+        age_h belong to the map alone.
+        """
+        if vtec_cal is not None and vtec_cal[1]:
+            return vtec_cal[0], 'ANCHORED_GNSS', 1.0, None, None
+        if gim is not None and 0 < gim.vtec_tecu <= 200:
+            return (gim.vtec_tecu, 'ANCHORED_GIM', gim.sigma_tecu,
+                    gim.product, gim.age_h)
+        if PhysicsFusionService._gd_usable(gd):
+            sigma = getattr(gd, 'tec_uncertainty_tecu', None)
+            return (gd.tec_u, 'ANCHORED_GROUP_DELAY',
+                    float(sigma) if sigma is not None else float('nan'),
+                    None, None)
+        return None, 'NO_ANCHOR', None, None, None
+
+    def _gim_at_midpoint(self, station: str, t: datetime) -> Optional[GimValue]:
+        """Map VTEC at the receiver-transmitter path midpoint, if known."""
+        coords = TRANSMITTER_COORDS.get(station)
+        if coords is None or self.gim_store is None:
+            return None
+        lat, lon = midpoint(self.receiver_lat, self.receiver_lon, *coords)
+        try:
+            return self.gim_store.vtec(lat, lon, t)
+        except Exception as e:
+            logger.warning(f"GIM lookup failed for {station}: {e}")
+            return None
 
     def _process_carrier_dtec(
         self,
@@ -1356,58 +1420,48 @@ class PhysicsFusionService:
         if not tick_data:
             return
 
-        # --- Anchor source selection (priority order) ---
-        # 1. GNSS overhead VTEC from local ZED-F9P (best: ~1 TECU accuracy)
-        # 2. Group-delay TEC from HF 1/f² fit (poor: SNR ~0.13, rarely usable)
-        # 3. No anchor (dTEC rate still valid as relative product)
-        #
-        # GNSS VTEC is overhead (zenith).  For dTEC anchoring we use it
-        # directly as the DC level for all stations — the integrated
-        # carrier-phase dTEC is a *relative* product, and the GNSS VTEC
-        # provides a much better absolute scale than group-delay TEC.
-        # A per-path slant correction could refine this further but the
-        # mapping function error (~10-30%) is still far smaller than the
-        # group-delay TEC noise floor.
-        gnss_vtec = self._read_gnss_vtec(float(minute_timestamp + 30))  # mid-minute
-        anchor_source = 'NONE'
+        # --- Anchor selection, per station path (priority order) ---
+        # 1. Calibrated GNSS overhead VTEC from the local receiver
+        #    (~1 TECU).  An uncalibrated row counts as absent.
+        # 2. Global ionosphere map VTEC at the path midpoint (ANCHORED_GIM).
+        # 3. Group-delay TEC from the HF 1/f² fit (poor: SNR ~0.13).
+        # 4. No anchor (dTEC rate still valid as a relative product).
+        minute_dt = datetime.fromtimestamp(minute_timestamp, tz=timezone.utc)
+        vtec_cal = self._read_gnss_vtec(float(minute_timestamp + 30))  # mid-minute
+        if vtec_cal is not None and not vtec_cal[1]:
+            logger.debug("GNSS VTEC row is uncalibrated; not used as an anchor")
 
-        # Build anchor lookup: station -> TEC in TECU
-        anchor_by_station: Dict[str, float] = {}
+        # Last usable group-delay result per station wins, as before.
+        gd_by_station: Dict[str, TECResult] = {}
+        for (station, mode), result in tec_estimates.items():
+            if self._gd_usable(result):
+                gd_by_station[station] = result
+            elif 0 < result.tec_u <= 200:
+                logger.debug(
+                    f"dTEC anchor suppressed for {station}: group-delay TEC confidence "
+                    f"{result.confidence:.2f} < 0.5 threshold "
+                    f"(TEC={result.tec_u:.1f} TECU). dTEC will be unanchored."
+                )
 
-        if gnss_vtec is not None:
-            # Use GNSS VTEC for all stations (overhead, station-independent)
-            anchor_source = 'GNSS'
-            for channel_records in tick_data.values():
-                for r in channel_records:
-                    st = r.get('station', '')
-                    if isinstance(st, bytes):
-                        st = st.decode('utf-8', errors='replace')
-                    if st and st not in anchor_by_station:
-                        anchor_by_station[st] = gnss_vtec
-            logger.info(
-                f"dTEC anchor: GNSS VTEC = {gnss_vtec:.1f} TECU "
-                f"(applied to {len(anchor_by_station)} stations)"
-            )
-        else:
-            # Fallback: group-delay TEC (rarely usable)
-            ANCHOR_MIN_CONFIDENCE = 0.5
-            for (station, mode), result in tec_estimates.items():
-                if result.confidence >= ANCHOR_MIN_CONFIDENCE and 0 < result.tec_u <= 200:
-                    anchor_by_station[station] = result.tec_u
-                    anchor_source = 'GROUP_DELAY'
-                elif result.confidence < ANCHOR_MIN_CONFIDENCE and 0 < result.tec_u <= 200:
-                    logger.debug(
-                        f"dTEC anchor suppressed for {station}: group-delay TEC confidence "
-                        f"{result.confidence:.2f} < {ANCHOR_MIN_CONFIDENCE} threshold "
-                        f"(TEC={result.tec_u:.1f} TECU). dTEC will be unanchored."
-                    )
-            if not anchor_by_station:
-                anchor_source = 'NONE'
+        # Anchor lookup: station -> (tec, status, sigma, product, age_h)
+        anchor_by_station: Dict[str, Tuple] = {}
+        for channel_records in tick_data.values():
+            for r in channel_records:
+                st = r.get('station', '')
+                if isinstance(st, bytes):
+                    st = st.decode('utf-8', errors='replace')
+                if st and st not in anchor_by_station:
+                    gim = None
+                    if not (vtec_cal is not None and vtec_cal[1]):
+                        gim = self._gim_at_midpoint(st, minute_dt)
+                    anchor_by_station[st] = self._choose_anchor(
+                        st, vtec_cal, gim, gd_by_station.get(st))
 
         ts_iso = datetime.fromtimestamp(
             minute_timestamp, tz=timezone.utc
         ).isoformat()
         n_written = 0
+        status_counts: Dict[str, int] = defaultdict(int)
 
         for channel, records in tick_data.items():
             if len(records) < 5:
@@ -1430,8 +1484,10 @@ class PhysicsFusionService:
                 if freq_mhz <= 0:
                     continue
 
-                # Get anchor TEC for this station (if available from group-delay)
-                anchor_tec = anchor_by_station.get(station)
+                # Anchor chosen for this station's path
+                (anchor_tec, anchor_src_status, anchor_sigma,
+                 anchor_product, anchor_age_h) = anchor_by_station.get(
+                    station, (None, 'NO_ANCHOR', None, None, None))
                 anchor_epoch = float(minute_timestamp + 30) if anchor_tec else None
 
                 try:
@@ -1481,7 +1537,7 @@ class PhysicsFusionService:
 
                 # anchor_status: human-readable reason for anchor state
                 if dtec_result.is_anchored:
-                    anchor_status = f'ANCHORED_{anchor_source}'
+                    anchor_status = anchor_src_status
                 elif anchor_tec is not None:
                     anchor_status = 'ANCHOR_LOW_CONF'
                 else:
@@ -1498,6 +1554,9 @@ class PhysicsFusionService:
                     'dtec_std_tecu': dtec_std,
                     'dtec_rate_tecu_per_s': rate_mean,
                     'anchor_tec_tecu': anchor_tec if anchor_tec else float('nan'),
+                    'anchor_sigma_tecu': anchor_sigma,
+                    'anchor_product': anchor_product,
+                    'anchor_age_h': anchor_age_h,
                     'is_anchored': dtec_result.is_anchored,
                     'anchor_status': anchor_status,
                     'sigma_noise_tecu': dtec_result.sigma_dtec_tecu,
@@ -1510,6 +1569,7 @@ class PhysicsFusionService:
 
                 if self._timed_write(self.dtec_writer, record, f'dTEC {channel}/{station}'):
                     n_written += 1
+                    status_counts[anchor_status] += 1
 
                 self._pet_watchdog()
 
@@ -1548,14 +1608,11 @@ class PhysicsFusionService:
                     logger.debug(f"Failed to write dTEC time series for {channel}/{station}: {e}")
 
         if n_written > 0:
-            n_anchored = sum(
-                1 for ch_records in tick_data.values()
-                for st in set(r.get('station', '') for r in ch_records)
-                if st in anchor_by_station
-            )
+            by_status = ", ".join(
+                f"{k}={v}" for k, v in sorted(status_counts.items()))
             logger.info(
                 f"Written {n_written} carrier-phase dTEC records for {minute_timestamp} "
-                f"({n_anchored} station-channels anchored via {anchor_source})"
+                f"(anchors: {by_status})"
             )
 
         # P3-C: Differential carrier-phase TEC between frequency pairs.
@@ -2020,12 +2077,17 @@ if __name__ == '__main__':
 
     # Load GNSS VTEC path and [storage] config from the config file.
     gnss_vtec_dir = None
+    gim_dir: Optional[Path] = Path("/var/lib/timestd/ionex")
     storage_config = {}
     if tomllib is not None:
         try:
             with open(args.config, 'rb') as _f:
                 _cfg = tomllib.load(_f)
             storage_config = _cfg.get('storage', {}) or {}
+            fusion_cfg = _cfg.get('fusion', {}) or {}
+            if 'gim_dir' in fusion_cfg:
+                # An empty string turns the map anchor off.
+                gim_dir = Path(fusion_cfg['gim_dir']) if fusion_cfg['gim_dir'] else None
             gnss_cfg = _cfg.get('gnss_vtec', {})
             if gnss_cfg.get('enabled', False):
                 hdf5_rel = gnss_cfg.get('hdf5_path')
@@ -2043,6 +2105,7 @@ if __name__ == '__main__':
         receiver_lon=rx_lon,
         gnss_vtec_dir=gnss_vtec_dir,
         storage_config=storage_config,
+        gim_dir=gim_dir,
     )
 
     service.run()

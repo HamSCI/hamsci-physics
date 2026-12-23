@@ -41,6 +41,10 @@ enabled          = true
 # and differential dTEC, GNSS-VTEC anchored.  This is a live product — it
 # runs every minute — so it defaults ON.
 enabled          = true
+# Directory of IONEX global ionosphere maps (IGS/CODE).  The fusion service
+# reads them as the dTEC anchor when no calibrated GNSS VTEC exists.  An empty
+# string turns the map anchor off.
+# gim_dir        = "/var/lib/timestd/ionex"
 
 [storage]
 # Data-product store.  Leave COMMENTED to use the shared default under

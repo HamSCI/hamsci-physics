@@ -305,3 +305,19 @@ Code: `src/hamsci_physics/gnss/` (`vtec_service.py`, `gnss_tec.py` the analyzer,
 `brdc_fetcher.py`). Tests: `tests/test_gnss_rtcm3_adapter.py`,
 `tests/test_gnss_vtec_service.py`, `tests/test_gnss_tec_bias.py`,
 `tests/test_gnss_vtec_service_bias.py`, `tests/test_cddis_bias_download.py`.
+
+## The dTEC anchor order
+
+The carrier-phase dTEC product needs one absolute TEC to anchor it. The fusion
+service chooses it for each station path, every minute:
+
+1. `ANCHORED_GNSS`: the local GNSS VTEC, only when its row has
+   `dcb_corrected` true. An uncalibrated row, or a table without that column,
+   counts as absent. Sigma 1.0 TECU.
+2. `ANCHORED_GIM`: the global ionosphere map VTEC at the path midpoint, from
+   the IONEX files in `[fusion] gim_dir` (default `/var/lib/timestd/ionex`; an
+   empty string disables it). The record also carries `anchor_product`,
+   `anchor_age_h` and the map's own `anchor_sigma_tecu`. A transmitter missing
+   from the station catalogue gets no map lookup.
+3. `ANCHORED_GROUP_DELAY`: the HF group-delay TEC, confidence 0.5 or better.
+4. `NO_ANCHOR`: the dTEC rate stays valid; the level stays relative.
