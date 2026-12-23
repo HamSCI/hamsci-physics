@@ -32,6 +32,8 @@ DAYS = {
     "L3_tid": 365,
     "L3C_propagation_stats": 365,
     "L3_gnss_vtec": 30,
+    # Profile TEC beside the global map, every 10 min (Michael: >= 30 days).
+    "L2_iono_tec_check": 30,
 }
 OWN_TABLES = tuple(DAYS)
 

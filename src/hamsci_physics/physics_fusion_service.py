@@ -113,6 +113,7 @@ class PhysicsFusionService:
         storage_config: Optional[Dict] = None,
         clock: Callable[[], float] = time.monotonic,
         gim_dir: Optional[Path] = Path("/var/lib/timestd/ionex"),
+        receiver_id: Optional[str] = None,
     ):
         self.data_root = Path(data_root)
         # Monotonic clock for the rediscovery and starvation timers.  Tests
@@ -333,6 +334,15 @@ class PhysicsFusionService:
 
         # Ionospheric model for F2 reflection heights (P-M22), lazily built.
         self._iono_model = None
+
+        # The 10-minute timing check (profile VTEC beside the global map).
+        # Built on first use; it reads the (station, MHz) pairs that
+        # _read_l2_slice last saw, so it adds no second discovery path.
+        self.receiver_id = receiver_id or 'unknown'
+        self._heard_channels: List[Tuple[str, float]] = []
+        self._tec_check = None
+        self._tec_check_unavailable = False
+        self._tec_check_service_logged = False
 
         logger.info(f"PhysicsFusionService initialized with {len(self.channels)} channels")
 
@@ -739,7 +749,12 @@ class PhysicsFusionService:
                 'mode': mode,
                 'n_raw': len(obs_list),
             })
-        
+
+        if measurements_by_station:
+            self._heard_channels = sorted({
+                (st.split('_')[0], round(m['frequency_hz'] / 1e6, 6))
+                for st, ms in measurements_by_station.items() for m in ms})
+
         return measurements_by_station
 
     def process_minute(self, minute_timestamp: int, station_data: Optional[Dict[Tuple[str, float, str], List[Dict]]] = None) -> bool:
@@ -1015,6 +1030,66 @@ class PhysicsFusionService:
             # The TID detector is best-effort science; never let it
             # crash the fusion cycle's timing-critical work.
             logger.warning(f"TID detection cycle failed: {exc}")
+
+    def _build_tec_check(self):
+        """Build the timing check: writer, model, and the iono data service."""
+        from hamsci_dsp.propagation.model import HFPropagationModel
+        from .iono_tec_check import IonoTecCheck
+
+        check_dir = self.data_root / 'phase2' / 'science' / 'iono_tec_check'
+        check_dir.mkdir(parents=True, exist_ok=True)
+        writer = make_data_product_writer(
+            output_dir=check_dir,
+            product_level='L2',
+            product_name='iono_tec_check',
+            channel='AGGREGATED',
+            processing_version='1.0.0',
+            station_metadata={'description': 'Profile TEC vs global map'},
+            storage_config=self._storage_config,
+        )
+        service = self
+
+        class _LockedBatchWriter:
+            """Writes under the service's per-writer lock and timeout."""
+            def write_measurements_batch(self, rows):
+                if not service._timed_write_batch(writer, rows, 'iono_tec_check'):
+                    raise RuntimeError('iono_tec_check write failed')
+
+        # Same WAM-IPE and GIRO sources as the timing processes.  start() is
+        # a no-op when the singleton already runs.  Without it the model
+        # falls back to its climatology, so the check still runs.
+        try:
+            from hamsci_dsp.ionosphere.data_service import IonoDataService
+            IonoDataService.get_instance().start()
+        except Exception as exc:
+            if not self._tec_check_service_logged:
+                self._tec_check_service_logged = True
+                logger.warning(f"IonoDataService did not start; the timing "
+                               f"check uses the model fallback: {exc}")
+
+        model = HFPropagationModel(self.receiver_lat, self.receiver_lon,
+                                   enable_realtime=True)
+        return IonoTecCheck(
+            self.receiver_id, self.receiver_lat, self.receiver_lon,
+            lambda: list(self._heard_channels), model, self.gim_store,
+            _LockedBatchWriter())
+
+    def _run_tec_check(self, now: Optional[datetime] = None) -> int:
+        """Run the 10-minute timing check when due.  Never raises."""
+        try:
+            if self._tec_check_unavailable:
+                return 0
+            now = now or datetime.now(timezone.utc)
+            if self._tec_check is None:
+                if not self._heard_channels:
+                    return 0          # nothing heard yet; build when there is
+                self._tec_check = self._build_tec_check()
+            if self._tec_check.due(now):
+                return self._tec_check.run_once(now)
+        except Exception as exc:
+            logger.warning(f"Timing check unavailable: {exc}")
+            self._tec_check_unavailable = True
+        return 0
 
     def _get_iono_model(self):
         """Lazily build the ionospheric model used for F2 reflection
@@ -1961,6 +2036,7 @@ class PhysicsFusionService:
                     systemd_daemon.notify('WATCHDOG=1')
                 
                 self._poll_once()
+                self._run_tec_check()
                 
                 # Sleep until next poll or minute
                 # We process once per minute, check every second for shutdown
@@ -2078,12 +2154,14 @@ if __name__ == '__main__':
     # Load GNSS VTEC path and [storage] config from the config file.
     gnss_vtec_dir = None
     gim_dir: Optional[Path] = Path("/var/lib/timestd/ionex")
+    receiver_id = None
     storage_config = {}
     if tomllib is not None:
         try:
             with open(args.config, 'rb') as _f:
                 _cfg = tomllib.load(_f)
             storage_config = _cfg.get('storage', {}) or {}
+            receiver_id = (_cfg.get('station', {}) or {}).get('callsign') or None
             fusion_cfg = _cfg.get('fusion', {}) or {}
             if 'gim_dir' in fusion_cfg:
                 # An empty string turns the map anchor off.
@@ -2106,6 +2184,7 @@ if __name__ == '__main__':
         gnss_vtec_dir=gnss_vtec_dir,
         storage_config=storage_config,
         gim_dir=gim_dir,
+        receiver_id=receiver_id,
     )
 
     service.run()

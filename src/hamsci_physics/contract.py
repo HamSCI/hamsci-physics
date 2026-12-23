@@ -84,7 +84,7 @@ def _data_sinks(config: dict, data_root: Path) -> list[dict[str, Any]]:
     # (table, mb_per_day), in sink order; days come from storage_expire.DAYS.
     volumes = [("L3_dtec", 40), ("L3_dtec_diff", 10), ("L3_dtec_timeseries", 10),
                ("L3_tec", 5), ("L3_tid", 1), ("L3C_propagation_stats", 1),
-               ("L3_physics", 1)]
+               ("L3_physics", 1), ("L2_iono_tec_check", 1)]
     sinks: list[dict[str, Any]] = [
         {"kind": "service", "target": f"{db}.{table}",
          "schema_ref": f"{db}:1", "retention_days": DAYS[table],
