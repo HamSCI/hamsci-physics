@@ -89,7 +89,8 @@ def net(monkeypatch):
     monkeypatch.setattr(cddis, 'get_cddis_session', lambda: _Sess(routes, log), raising=False)
     monkeypatch.setattr(cddis, '_HAS_CDDIS_AUTH', True)
     monkeypatch.setattr(cddis.requests, 'Session', lambda: _Sess(routes, log))
-    monkeypatch.delenv('GNSS_BIAS_MIRROR_URL', raising=False)
+    # Empty disables the built-in fleet mirror, so each test names its own.
+    monkeypatch.setenv('GNSS_BIAS_MIRROR_URL', '')
     return routes, log
 
 
@@ -158,3 +159,22 @@ def test_a_mirror_that_times_out_is_not_asked_again(net, tmp_path, monkeypatch):
     monkeypatch.setattr(cddis.requests, 'Session', lambda: Stall(routes, log))
     cddis.CDDISDownloader(str(tmp_path)).download_latest_rapid_dcb(max_days_ago=10)
     assert sum(u.startswith(MIRROR) for u in log) == 1
+
+
+def test_fleet_mirror_is_the_default(net, tmp_path, monkeypatch):
+    """With GNSS_BIAS_MIRROR_URL unset, every station reads the wd30 fleet mirror."""
+    routes, log = net
+    monkeypatch.delenv('GNSS_BIAS_MIRROR_URL')
+    assert cddis.DEFAULT_MIRROR_URL == 'https://wd30.wsprdaemon.org/gnss-products/'
+    routes[cddis.DEFAULT_MIRROR_URL] = (200, GZ)
+    assert cddis.CDDISDownloader(str(tmp_path)).download_latest_rapid_dcb(max_days_ago=2)
+    assert log[0].startswith(cddis.DEFAULT_MIRROR_URL)
+
+
+def test_empty_mirror_url_means_cddis_only(net, tmp_path, monkeypatch):
+    """bias_mirror_url = "" in the config (or an empty variable) turns the mirror off."""
+    routes, log = net
+    monkeypatch.delenv('GNSS_BIAS_MIRROR_URL')
+    routes[CDDIS] = (200, GZ)
+    assert cddis.CDDISDownloader(str(tmp_path)).download_latest_rapid_dcb(max_days_ago=2, mirror_url='')
+    assert all(u.startswith(CDDIS) for u in log)
