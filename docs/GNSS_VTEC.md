@@ -321,3 +321,34 @@ service chooses it for each station path, every minute:
    from the station catalogue gets no map lookup.
 3. `ANCHORED_GROUP_DELAY`: the HF group-delay TEC, confidence 0.5 or better.
 4. `NO_ANCHOR`: the dTEC rate stays valid; the level stays relative.
+
+### Map products and their ranking
+
+The map reader prefers files in this order:
+
+1. IGS final (`IGS0OPSFIN`), sigma 2 TECU.
+2. IGS rapid (`IGS0OPSRAP`), sigma 3 TECU.
+3. CODE rapid (`COD0OPSRAP`), sigma 3 TECU.
+4. CODE forecast for today (`COD0OPSP0D`).
+5. CODE forecast for tomorrow (`COD0OPSP1D`).
+
+A forecast has sigma 5 TECU plus 0.1 TECU for each hour of age. The reader
+ignores forecasts older than 48 h.
+
+## The L2_iono_tec_check product
+
+This product checks the propagation model against the global map. It changes
+no delay. The physics fusion service writes it every 10 minutes. No timing
+process writes it or loads a map.
+
+For each transmitter, frequency and feasible propagation mode, one row holds
+two numbers: the VTEC of the electron-density profile that set the mode's
+delay, and the map VTEC at the mode's reflection point.
+
+The rows go to a table in `phase2/timestd.db`. The store keeps them 30 days.
+The quality flag does not live in the table. Readers derive it from the
+fields present: GOOD when profile and map VTEC both exist, MARGINAL when only
+the profile exists, BAD when the profile VTEC is missing. The map needs
+`[fusion] gim_dir`; without it every row reads MARGINAL or BAD.
+
+Code: `src/hamsci_physics/iono_tec_check.py`.
