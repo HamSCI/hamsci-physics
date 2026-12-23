@@ -292,7 +292,7 @@ def main(argv: Optional[list] = None) -> int:
     # succeeds); --download-only fetches them in the foreground.
     dcb_data = {}
     downloader = CDDISDownloader()
-    bias_mirror = gnss_cfg.get("bias_mirror_url") or None
+    bias_mirror = gnss_cfg.get("bias_mirror_url")   # absent: env, else the wd30 mirror; "": none
     if args.download_only:
         dcb_data = load_bias_data(downloader, bias_mirror)
         logger.info(f"Loaded {len(dcb_data)} bias entries.")

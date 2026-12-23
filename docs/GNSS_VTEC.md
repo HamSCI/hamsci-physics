@@ -262,7 +262,7 @@ reads `Receiver speaks UBX (RXM-RAWX + NAV-SAT)` instead, with no `BRDC` line.
 | log: `... no ephemeris for G[...]` | the BRDC download failed | the station needs internet (§4); look for `BRDC fetch failed` lines |
 | the unit never starts | no `/etc/hamsci-physics/gnss-vtec.toml` | write the file (§5) and restart the unit |
 | unit killed with `Watchdog timeout`, repeatedly | a silent or refusing box, on a build before the sliced wait | update hamsci-physics; the service waits in slices that pet the watchdog |
-| `No satellite bias file` at start | no NASA Earthdata login for satellite biases, and no `GNSS_BIAS_MIRROR_URL` | not harmless: each satellite's slant TEC then carries its own code bias (up to about ±26 TECU), the average steps whenever a satellite rises or sets, and the receiver-bias estimate cannot settle. Set `GNSS_BIAS_MIRROR_URL` to the fleet mirror, or install a login ([NASA_EARTHDATA_SETUP.md](NASA_EARTHDATA_SETUP.md)). The service retries every 6 h |
+| `No satellite bias file` at start | the fleet mirror on wd30 unreachable or turned off (`GNSS_BIAS_MIRROR_URL` or `bias_mirror_url` set empty), and no NASA Earthdata login | not harmless: each satellite's slant TEC then carries its own code bias (up to about ±26 TECU), the average steps whenever a satellite rises or sets, and the receiver-bias estimate cannot settle. Check that https://wd30.wsprdaemon.org/gnss-products/ answers, or install a login ([NASA_EARTHDATA_SETUP.md](NASA_EARTHDATA_SETUP.md)). The service retries every 6 h |
 
 When you read a box's status page, the address of the connected client is the
 *station's*, not the box's.
@@ -282,8 +282,8 @@ averages the satellites above 20 degrees after a symmetric outlier gate (median
 ± the larger of 5 TECU and 4 robust standard deviations).
 
 Two code biases matter. Each satellite's comes from the CAS rapid bias file,
-through the fleet mirror (`GNSS_BIAS_MIRROR_URL`) or CDDIS with an Earthdata
-login; the service retries every 6 h while it has none and refreshes daily. The
+through the fleet mirror on wd30 (the default; `GNSS_BIAS_MIRROR_URL` overrides
+it) or CDDIS with an Earthdata login; the service retries every 6 h while it has none and refreshes daily. The
 receiver's own bias comes from the data: the service picks the value that makes
 simultaneous satellites agree best (a wrong value adds B/m(e), which differs
 with elevation). It estimates once 4 h of data exist, then daily over 24 h, and

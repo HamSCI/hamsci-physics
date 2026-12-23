@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 
 FETCH_TIMEOUT_S = 20   # per request; the service runs this off its main loop
 
+# The fleet mirror on wd30 (wsprdaemon-server sigmondb ionex-fetch) holds the CAS
+# bias files fetched once with an Earthdata login, so stations need no login of
+# their own.  GNSS_BIAS_MIRROR_URL or [gnss_vtec] bias_mirror_url overrides it;
+# an empty value means CDDIS only.
+DEFAULT_MIRROR_URL = 'https://wd30.wsprdaemon.org/gnss-products/'
+
 class CDDISDownloader:
     def __init__(self, output_dir="data/dcb"):
         # Ensure output_dir is absolute or relative to CWD correctly.
@@ -43,13 +49,14 @@ class CDDISDownloader:
         Download the latest CAS multi-GNSS rapid bias file; return its unzipped path.
 
         Searches back from 2 days ago up to max_days_ago.  A fleet mirror serving the
-        same file names flat (mirror_url, default $GNSS_BIAS_MIRROR_URL) is tried
+        same file names flat (mirror_url, default $GNSS_BIAS_MIRROR_URL, else
+        DEFAULT_MIRROR_URL; empty means none) is tried
         first, without credentials; then CDDIS through Earthdata Login.  Only gzip
         data is kept: CDDIS answers a refused or missing login with its login page
         and HTTP 200, which stops the search (every day would fail the same way).
         """
         if mirror_url is None:
-            mirror_url = os.environ.get('GNSS_BIAS_MIRROR_URL') or None
+            mirror_url = os.environ.get('GNSS_BIAS_MIRROR_URL', DEFAULT_MIRROR_URL)
         if mirror_url:
             mirror_url = mirror_url.rstrip('/') + '/'
         cddis_ok = True
