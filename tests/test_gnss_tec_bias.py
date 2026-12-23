@@ -76,6 +76,9 @@ SIX = {'G01': (25.0, 0.004), 'G05': (40.0, -0.002), 'G12': (60.0, 0.001),
        'G18': (80.0, -0.003), 'G24': (30.0, 0.003), 'G29': (50.0, -0.001)}
 
 
+ZERO_BIASES = {(sv, 'C1C', 'C2L'): 0.0 for sv in SIX}
+
+
 def mean_vtec(res):
     vals = [r['vtec_u'] for r in res.values()]
     return sum(vals) / len(vals)
@@ -220,7 +223,7 @@ def test_receiver_bias_of_either_sign_is_estimated(rx_tecu):
     bias that reads high.  The least-scatter estimate over hours recovers either sign."""
     rx_m = -rx_tecu * M_PER_TECU          # a bias that adds rx_tecu of STEC to every satellite
     sky = Sky(SIX, vtec=lambda t: 8.0 + 4.0 * math.sin(2 * math.pi * t / 86400.0), rx_dcb_m=rx_m)
-    an = GNSSTECAnalyzer(rx_min_span_s=2 * 3600, rx_update_s=3600)
+    an = GNSSTECAnalyzer(dcb_data=ZERO_BIASES, rx_min_span_s=2 * 3600, rx_update_s=3600)
     res = sky.run(an, 0, 3 * 3600, dt=5)
     assert an.rx_dcb_meters == pytest.approx(rx_m, abs=0.2 * M_PER_TECU)
     for sv, r in res.items():
@@ -230,7 +233,7 @@ def test_receiver_bias_of_either_sign_is_estimated(rx_tecu):
 def test_receiver_bias_is_not_guessed_from_one_epoch():
     """Until the window spans rx_min_span_s, the starting value stands."""
     sky = Sky(SIX, vtec=10.0, rx_dcb_m=-8.0 * M_PER_TECU)
-    an = GNSSTECAnalyzer(rx_dcb_meters=0.0, rx_min_span_s=2 * 3600)
+    an = GNSSTECAnalyzer(dcb_data=ZERO_BIASES, rx_dcb_meters=0.0, rx_min_span_s=2 * 3600)
     sky.run(an, 0, 1800, dt=5)
     assert an.rx_dcb_meters == 0.0
 
@@ -240,3 +243,59 @@ def test_receiver_bias_starts_from_a_saved_value():
     an = GNSSTECAnalyzer(rx_dcb_meters=-8.0 * M_PER_TECU)
     res = sky.run(an, 0, 120)
     assert mean_vtec(res) == pytest.approx(10.0, abs=0.05)
+
+
+def test_no_receiver_estimate_without_satellite_biases():
+    """Without satellite biases the scatter comes from them, not from the receiver:
+    the estimate would land 15-19 TECU of STEC off (review of this branch)."""
+    sky = Sky(SIX, vtec=10.0, rx_dcb_m=-8.0 * M_PER_TECU)
+    an = GNSSTECAnalyzer(rx_min_span_s=2 * 3600, rx_update_s=3600)
+    sky.run(an, 0, 3 * 3600, dt=5)
+    assert an.rx_dcb_meters == 0.0 and not an.rx_dcb_calibrated
+
+
+def test_first_estimate_comes_early_then_daily():
+    """Defaults: a first estimate once the window spans rx_min_span_s, then one a day,
+    so the output does not step every hour as daytime gradients move."""
+    sky = Sky(SIX, vtec=10.0, rx_dcb_m=-8.0 * M_PER_TECU)
+    an = GNSSTECAnalyzer(dcb_data=ZERO_BIASES)
+    calls = []
+    real = an.estimate_rx_dcb
+
+    def counted():
+        calls.append(1)
+        return real()
+    an.estimate_rx_dcb = counted
+    sky.run(an, 0, 4 * 3600 + 600, dt=10)
+    assert an.rx_dcb_calibrated
+    n_first = len(calls)
+    sky.run(an, 4 * 3600 + 600, 10 * 3600, dt=10)
+    assert len(calls) == n_first
+
+
+def test_saved_value_counts_as_calibrated():
+    assert GNSSTECAnalyzer(rx_dcb_meters=-0.8, rx_dcb_known=True).rx_dcb_calibrated
+    assert not GNSSTECAnalyzer().rx_dcb_calibrated
+
+
+def test_repeated_epoch_time_does_not_break_arcs():
+    """Two messages with the same time of week (1004 and 1077 in one stream) must not
+    reset every arc on every epoch."""
+    sky = Sky({'G05': (45.0, 0.0)}, vtec=10.0)
+    an = GNSSTECAnalyzer()
+    res = None
+    for tow in range(0, 60):
+        res = sky.epoch(an, tow) or res
+        sky.lock['G05'] -= 1000            # same lock time on the repeat
+        res = sky.epoch(an, tow) or res
+    assert res and res['G05']['vtec_u'] == pytest.approx(10.0, abs=0.05)
+
+
+def test_one_cycle_slip_across_a_short_gap_is_caught():
+    """After 20 s of silence (under ARC_GAP_S) a one-cycle L1 slip must still break the arc."""
+    sky = Sky({'G05': (45.0, 0.0)}, vtec=10.0)
+    an = GNSSTECAnalyzer()
+    sky.run(an, 0, 40)
+    sky.amb['G05'] += C / FREQ_GPS_L1
+    res = sky.run(an, 60, 140)
+    assert res['G05']['vtec_u'] == pytest.approx(10.0, abs=0.05)

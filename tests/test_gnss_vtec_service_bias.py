@@ -45,13 +45,13 @@ def test_receiver_bias_round_trips(tmp_path):
 def test_receiver_bias_of_another_receiver_is_not_used(tmp_path):
     p = tmp_path / 'rx_dcb.json'
     vs.save_rx_dcb(p, 'serial:/dev/ttyACM0', 1.2)
-    assert vs.load_rx_dcb(p, 'tcp:gnss:2101') == 0.0
+    assert vs.load_rx_dcb(p, 'tcp:gnss:2101') is None
 
 
-def test_missing_or_corrupt_file_reads_zero(tmp_path):
-    assert vs.load_rx_dcb(tmp_path / 'none.json', 'x') == 0.0
+def test_missing_or_corrupt_file_reads_none(tmp_path):
+    assert vs.load_rx_dcb(tmp_path / 'none.json', 'x') is None
     (tmp_path / 'bad.json').write_text('{')
-    assert vs.load_rx_dcb(tmp_path / 'bad.json', 'x') == 0.0
+    assert vs.load_rx_dcb(tmp_path / 'bad.json', 'x') is None
 
 
 def test_save_keeps_other_receivers(tmp_path):
@@ -108,3 +108,17 @@ def test_load_bias_data_passes_the_configured_mirror():
             return None
     assert vs.load_bias_data(D(), mirror_url='https://wd30.example/gnss-products/') == {}
     assert seen['mirror'] == 'https://wd30.example/gnss-products/'
+
+
+def test_first_bias_attempt_is_immediate_not_before_ready():
+    """With now=None the first attempt is due at once, in the refresher (a thread in the
+    service), so start-up never waits on a download (review of this branch, critical)."""
+    calls = []
+    r = vs.BiasRefresher(lambda: calls.append(1) or {}, have=False, now=None)
+    r.maybe(_An(), now=10.0)
+    assert calls == [1]
+
+
+def test_floor_applies_only_once_calibrated():
+    assert vs.vtec_floor(calibrated=True) == -5.0
+    assert vs.vtec_floor(calibrated=False) < -20.0

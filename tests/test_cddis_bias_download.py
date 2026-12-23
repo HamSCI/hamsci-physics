@@ -128,3 +128,33 @@ def test_no_credentials_and_no_mirror_returns_none(net, tmp_path, monkeypatch):
         raise FileNotFoundError('No NASA Earthdata credentials found')
     monkeypatch.setattr(cddis, 'get_cddis_session', none)
     assert cddis.CDDISDownloader(str(tmp_path)).download_latest_rapid_dcb(max_days_ago=3) is None
+
+
+def test_unreadable_netrc_returns_none(net, tmp_path, monkeypatch):
+    def denied():
+        raise PermissionError(13, 'Permission denied', '/etc/hamsci-physics/earthdata-netrc')
+    monkeypatch.setattr(cddis, 'get_cddis_session', denied)
+    assert cddis.CDDISDownloader(str(tmp_path)).download_latest_rapid_dcb(max_days_ago=3) is None
+
+
+def test_corrupt_gzip_returns_none_and_leaves_nothing(net, tmp_path):
+    routes, _ = net
+    routes[CDDIS] = (200, GZ[:12] + b'\x00' * 40)       # gzip header, broken body
+    assert cddis.CDDISDownloader(str(tmp_path)).download_latest_rapid_dcb(max_days_ago=2) is None
+    assert [p.name for p in tmp_path.iterdir()] == []
+
+
+def test_a_mirror_that_times_out_is_not_asked_again(net, tmp_path, monkeypatch):
+    """Start-up must not wait (days x 60 s) on a stalled mirror."""
+    routes, log = net
+    monkeypatch.setenv('GNSS_BIAS_MIRROR_URL', MIRROR)
+
+    class Stall(_Sess):
+        def get(self, url, **kw):
+            self.log.append(url)
+            if url.startswith(MIRROR):
+                raise requests.exceptions.ConnectTimeout('stalled')
+            return _Get(404, b'')
+    monkeypatch.setattr(cddis.requests, 'Session', lambda: Stall(routes, log))
+    cddis.CDDISDownloader(str(tmp_path)).download_latest_rapid_dcb(max_days_ago=10)
+    assert sum(u.startswith(MIRROR) for u in log) == 1

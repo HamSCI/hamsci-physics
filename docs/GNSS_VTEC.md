@@ -284,11 +284,15 @@ averages the satellites above 20 degrees after a symmetric outlier gate (median
 Two code biases matter. Each satellite's comes from the CAS rapid bias file,
 through the fleet mirror (`GNSS_BIAS_MIRROR_URL`) or CDDIS with an Earthdata
 login; the service retries every 6 h while it has none and refreshes daily. The
-receiver's own bias comes from the data: every hour the service picks the value
-that makes simultaneous satellites agree best over the last 6 h (a wrong value
-adds B/m(e), which differs with elevation). It needs 2 h of data first and
-starts from the value saved in `data/dcb/rx_dcb.json` (key: the receiver's
-address). Large horizontal TEC gradients bias this estimate a little.
+receiver's own bias comes from the data: the service picks the value that makes
+simultaneous satellites agree best (a wrong value adds B/m(e), which differs
+with elevation). It estimates once 4 h of data exist, then daily over 24 h, and
+only with satellite biases loaded. It starts from the value saved in
+`data/dcb/rx_dcb.json` (key: the receiver's address). Until satellite biases
+and a receiver value both exist, records carry `dcb_corrected = false` and the
+receiver's whole bias. Large horizontal TEC gradients bias the estimate a
+little. Satellite biases never load before the service reports ready: a
+background thread fetches them right after start.
 
 A 2026-12-23 review against Madrigal's GNSS TEC maps found the earlier version
 7.5-10 TECU high on B4 and ND: no satellite biases, a one-sided, one-epoch

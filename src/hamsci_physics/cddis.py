@@ -5,6 +5,8 @@ import gzip
 import shutil
 import glob
 import logging
+import netrc
+import zlib
 
 try:
     from hamsci_physics.cddis_auth import get_cddis_session
@@ -13,6 +15,8 @@ except ImportError:
     _HAS_CDDIS_AUTH = False
 
 logger = logging.getLogger(__name__)
+
+FETCH_TIMEOUT_S = 20   # per request; the service runs this off its main loop
 
 class CDDISDownloader:
     def __init__(self, output_dir="data/dcb"):
@@ -49,6 +53,7 @@ class CDDISDownloader:
         if mirror_url:
             mirror_url = mirror_url.rstrip('/') + '/'
         cddis_ok = True
+        mirror_ok = bool(mirror_url)
         for days_ago in range(2, max_days_ago + 1):
             year, doy = self.get_doy_date(days_ago=days_ago)
             filename = f"CAS0OPSRAP_{year}{doy}0000_01D_01D_DCB.BIA.gz"
@@ -58,21 +63,31 @@ class CDDISDownloader:
                 logger.info(f"Bias file {filename} already here")
                 return unzipped_path
 
-            if mirror_url:
+            if mirror_ok:
                 status = self._fetch(requests.Session(), mirror_url + filename, local_path)
                 if status == 'ok':
-                    return self._gunzip(local_path, unzipped_path)
+                    got = self._gunzip(local_path, unzipped_path)
+                    if got:
+                        return got
+                elif status == 'error':
+                    mirror_ok = False     # unreachable or stalled: do not wait on it again
             if not cddis_ok:
                 continue
             try:
                 session = get_cddis_session() if _HAS_CDDIS_AUTH else requests.Session()
-            except (FileNotFoundError, ValueError) as e:
+            except (OSError, ValueError, netrc.NetrcParseError) as e:   # absent, unreadable, bad
                 logger.error(f"No usable Earthdata credentials for CDDIS: {e}")
                 cddis_ok = False
                 continue
             status = self._fetch(session, f"{self.base_url}/{year}/{filename}", local_path)
             if status == 'ok':
-                return self._gunzip(local_path, unzipped_path)
+                got = self._gunzip(local_path, unzipped_path)
+                if got:
+                    return got
+                continue
+            if status == 'error':
+                cddis_ok = False          # unreachable or stalled: stop, retry later
+                continue
             if status in ('auth', 'not_gzip'):
                 logger.error("CDDIS refused the Earthdata login (HTTP 401, or its login page "
                              "as HTTP 200); check the netrc and that the account has CDDIS "
@@ -87,7 +102,7 @@ class CDDISDownloader:
         'missing' (any other status) or 'error'."""
         try:
             with session:
-                r = session.get(url, stream=True, timeout=60)
+                r = session.get(url, stream=True, timeout=FETCH_TIMEOUT_S)
                 if r.status_code == 401:
                     return 'auth'
                 if r.status_code != 200:
@@ -110,13 +125,16 @@ class CDDISDownloader:
 
     @staticmethod
     def _gunzip(local_path, unzipped_path):
+        """Unzip to a temporary name, then rename: a half-written file never looks done."""
+        tmp = unzipped_path + '.part'
         try:
-            with gzip.open(local_path, 'rb') as f_in, open(unzipped_path, 'wb') as f_out:
+            with gzip.open(local_path, 'rb') as f_in, open(tmp, 'wb') as f_out:
                 shutil.copyfileobj(f_in, f_out)
-        except (OSError, EOFError) as e:
+            os.replace(tmp, unzipped_path)
+        except (OSError, EOFError, zlib.error) as e:
             logger.error(f"Unzip failed for {local_path}: {e}")
-            if os.path.exists(unzipped_path):
-                os.remove(unzipped_path)
+            if os.path.exists(tmp):
+                os.remove(tmp)
             return None
         finally:
             if os.path.exists(local_path):

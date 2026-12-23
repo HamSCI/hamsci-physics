@@ -144,13 +144,22 @@ def robust_mean(values, floor_tecu: float = 5.0, k: float = 4.0):
     return sum(kept) / len(kept), len(kept)
 
 
-def load_rx_dcb(path, source_id: str) -> float:
-    """The receiver DCB (metres) saved for this receiver, or 0.0."""
+def load_rx_dcb(path, source_id: str):
+    """The receiver DCB (metres) saved for this receiver, or None."""
     try:
         rec = json.loads(Path(path).read_text()).get(source_id)
-        return float(rec["meters"]) if rec else 0.0
+        v = float(rec["meters"]) if rec else None
+        return v if v is None or math.isfinite(v) else None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return 0.0
+        return None
+
+
+def vtec_floor(calibrated: bool) -> float:
+    """Lowest epoch VTEC kept.  Calibrated, values below -5 TECU mean a broken
+    pipeline.  Uncalibrated (no satellite biases or no receiver DCB yet), the whole
+    receiver bias can sit in the value, so the floor only stops garbage; the
+    record says dcb_corrected = False."""
+    return -5.0 if calibrated else -100.0
 
 
 def save_rx_dcb(path, source_id: str, meters: float) -> None:
@@ -173,9 +182,10 @@ class BiasRefresher:
     """Fetch satellite biases again: every retry_s while none have loaded, every
     refresh_s once they have.  load() returns a bias dict ({} on failure).  With
     background=True it runs in a thread (a download can outlast WatchdogSec) and a
-    later maybe() installs the result; a failed refresh keeps the biases in use."""
+    later maybe() installs the result; a failed refresh keeps the biases in use.
+    now=None makes the first attempt due at once."""
 
-    def __init__(self, load, have: bool, now: float, retry_s: float = 6 * 3600,
+    def __init__(self, load, have: bool, now, retry_s: float = 6 * 3600,
                  refresh_s: float = 24 * 3600, background: bool = False):
         self.load, self.have = load, have
         self.retry_s, self.refresh_s = retry_s, refresh_s
@@ -185,6 +195,8 @@ class BiasRefresher:
         self._result = None
 
     def _due(self, now):
+        if self.last_try is None:      # never tried: due at once
+            return True
         return now - self.last_try >= (self.refresh_s if self.have else self.retry_s)
 
     def _install(self, analyzer, data):
@@ -274,23 +286,16 @@ def main(argv: Optional[list] = None) -> int:
             while True:
                 _sleep_petting_watchdog(3600)   # 60 s sleeps raced WatchdogSec=60
 
-    # 1. Prepare DCB Data (only if GNSS VTEC is enabled)
+    # 1. Satellite biases.  Never downloaded here: a stalled server would hold the
+    # service past systemd's start timeout and restart-loop every station.  The
+    # BiasRefresher thread fetches them right after start (and every 6 h until it
+    # succeeds); --download-only fetches them in the foreground.
     dcb_data = {}
-    if enabled:
-        logger.info("GNSS VTEC enabled - initializing CDDIS Downloader for DCB corrections...")
-        downloader = CDDISDownloader()
-        bias_mirror = gnss_cfg.get("bias_mirror_url") or None
+    downloader = CDDISDownloader() if enabled or args.download_only else None
+    bias_mirror = gnss_cfg.get("bias_mirror_url") or None
+    if args.download_only:
         dcb_data = load_bias_data(downloader, bias_mirror)
-        if not dcb_data:
-            # Each satellite's STEC is then off by its bias (C1C-C2L sd ~5 ns, up to
-            # +-26 TECU); the service retries every 6 h (BiasRefresher).
-            logger.error("No satellite bias file: VTEC carries every satellite's code bias "
-                         "until one loads (retry every 6 h)")
-        else:
-            logger.info(f"Loaded {len(dcb_data)} bias entries.")
-    else:
-        logger.info("GNSS VTEC disabled - skipping DCB download")
-
+        logger.info(f"Loaded {len(dcb_data)} bias entries.")
 
     if args.download_only:
         return 0
@@ -310,11 +315,17 @@ def main(argv: Optional[list] = None) -> int:
     rx_dcb_path = Path(gnss_cfg.get("rx_dcb_file", "data/dcb/rx_dcb.json"))
     rx_source_id = source.describe()
     rx_dcb_start = load_rx_dcb(rx_dcb_path, rx_source_id)
-    analyzer = GNSSTECAnalyzer(dcb_data, rx_dcb_meters=rx_dcb_start)
-    rx_dcb_saved = rx_dcb_start
-    logger.info(f"Receiver DCB at start: {rx_dcb_start:.3f} m (saved value for {rx_source_id})")
-    bias_refresher = (BiasRefresher(lambda: load_bias_data(downloader, bias_mirror), have=bool(dcb_data),
-                                    now=time.time(), background=True) if enabled else None)
+    analyzer = GNSSTECAnalyzer(dcb_data, rx_dcb_meters=rx_dcb_start or 0.0,
+                               rx_dcb_known=rx_dcb_start is not None)
+    rx_dcb_saved = analyzer.rx_dcb_meters
+    if rx_dcb_start is None:
+        logger.warning(f"No saved receiver DCB for {rx_source_id}: VTEC carries the receiver "
+                       "bias (dcb_corrected=False) until the first estimate, ~4 h after the "
+                       "satellite biases load")
+    else:
+        logger.info(f"Receiver DCB at start: {rx_dcb_start:.3f} m (saved for {rx_source_id})")
+    bias_refresher = (BiasRefresher(lambda: load_bias_data(downloader, bias_mirror), have=False,
+                                    now=None, background=True) if enabled else None)
 
     # Startup self-test: catch physics regressions before entering main loop
     from hamsci_physics.gnss.gnss_tec import _MODULE_VERSION
@@ -374,10 +385,9 @@ def main(argv: Optional[list] = None) -> int:
     # Plausibility bounds for VTEC (TECU).  Nighttime minimum ~1, daytime
     # storm maximum ~300, but sustained values outside [0,150] indicate a
     # processing bug rather than real ionospheric conditions.
-    # The minimum sits well below zero so that, with robust_mean doing the outlier
-    # work on both sides, this gate catches only a broken pipeline (it used to cut
-    # at -1 TECU and so lifted night averages: review 2026-12-23, E4).
-    VTEC_PLAUSIBLE_MIN = -5.0
+    # The minimum comes from vtec_floor(): with robust_mean doing the outlier work
+    # on both sides, the gate catches only a broken pipeline (it used to cut at
+    # -1 TECU and so lifted night averages: review 2026-12-23, E4).
     VTEC_PLAUSIBLE_MAX = 150.0
     CONSECUTIVE_REJECT_LIMIT = 300  # ~5 min at 1 Hz
     VTEC_LOG_INTERVAL_S = 60.0      # one INFO summary a minute; each epoch at DEBUG
@@ -562,12 +572,14 @@ def main(argv: Optional[list] = None) -> int:
                                 logger.debug(f"VTEC: {avg_vtec:.2f} TECU (Sats: {n_used})")
 
                             # ── Plausibility gate ──
-                            if not (VTEC_PLAUSIBLE_MIN <= avg_vtec <= VTEC_PLAUSIBLE_MAX):
+                            calibrated = bool(analyzer.dcb_data) and analyzer.rx_dcb_calibrated
+                            vtec_min = vtec_floor(calibrated)
+                            if not (vtec_min <= avg_vtec <= VTEC_PLAUSIBLE_MAX):
                                 consecutive_rejects += 1
                                 if consecutive_rejects == 1 or consecutive_rejects % 60 == 0:
                                     logger.warning(
                                         f"VTEC plausibility rejection #{consecutive_rejects}: "
-                                        f"{avg_vtec:.2f} TECU outside [{VTEC_PLAUSIBLE_MIN}, {VTEC_PLAUSIBLE_MAX}]")
+                                        f"{avg_vtec:.2f} TECU outside [{vtec_min}, {VTEC_PLAUSIBLE_MAX}]")
                                 if consecutive_rejects >= CONSECUTIVE_REJECT_LIMIT:
                                     logger.error(
                                         f"{consecutive_rejects} consecutive implausible VTEC values "
@@ -599,9 +611,9 @@ def main(argv: Optional[list] = None) -> int:
                                     'vtec_tecu': avg_vtec,
                                     'n_satellites': n_used,
                                     'quality_flag': 'GOOD' if n_used >= 6 else 'MARGINAL' if n_used >= 4 else 'BAD',
-                                    'processing_version': '1.0.0',
+                                    'processing_version': '2.0.0',
                                     'min_elevation_deg': 20.0,
-                                    'dcb_corrected': bool(dcb_data)
+                                    'dcb_corrected': calibrated
                                 }
                                 hdf5_write_buffer.append(measurement)
                         else:

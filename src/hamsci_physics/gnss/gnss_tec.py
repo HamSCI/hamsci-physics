@@ -97,8 +97,8 @@
  - **Receiver DCB**: estimated from hours of leveled, satellite-corrected
    STEC by the least-scatter method: the value of B that makes the VTEC of
    simultaneous satellites agree best, since a wrong B adds B/m(e), which
-   differs with elevation.  Closed form, either sign, refreshed every
-   rx_update_s over a trailing rx_window_s, and saved by the service so a
+   differs with elevation.  Closed form, either sign, first after rx_min_span_s (4 h), then daily over a
+   trailing rx_window_s (24 h), and saved by the service so a
    restart starts from the last value.  Horizontal TEC gradients that
    correlate with elevation bias it slightly; it needs satellite biases to
    be meaningful.
@@ -146,7 +146,8 @@ FREQ_GPS_L2 = 1227.60e6
 MIN_ARC_EPOCHS = 10            # samples before an arc reports (10 s at 1 Hz)
 ARC_GAP_S = 30.0               # a longer silence starts a new arc
 SLIP_BASE_M = 0.05             # geometry-free phase jump that marks a slip...
-SLIP_RATE_M_PER_S = 0.01       # ...plus this much per second between epochs
+SLIP_RATE_M_PER_S = 0.01       # ...plus this much per second between epochs,
+SLIP_DT_CAP_S = 5.0            # counted up to 5 s, so a 0.19 m slip shows across any gap
 RX_ELEV_MIN = 20.0             # satellites used for the receiver-bias estimate
 CP_VALID = 0x02                # UBX trkStat bit 1
 SUB_HALF_CYC = 0x08            # UBX trkStat bit 3: half cycle subtracted
@@ -172,14 +173,17 @@ class GNSSTECAnalyzer:
     - the stability of the receiver DCB estimate,
     - and the leveling convergence time after cycle slips.
     """
-    def __init__(self, dcb_data=None, rx_dcb_meters=0.0, rx_window_s=6 * 3600.0,
-                 rx_min_span_s=2 * 3600.0, rx_update_s=3600.0, rx_sample_s=30.0):
+    def __init__(self, dcb_data=None, rx_dcb_meters=0.0, rx_dcb_known=False,
+                 rx_window_s=24 * 3600.0, rx_min_span_s=4 * 3600.0,
+                 rx_update_s=24 * 3600.0, rx_sample_s=30.0):
         self.dcb_data = self._build_l2c_dcbs(dcb_data) if dcb_data else {}
         self.state = defaultdict(dict)   # sv -> arc state
         self.sat_positions = {}          # sv -> {'elev', 'azim', 'updated'}
         # Receiver inter-frequency bias (metres in P1-P2), from the service's saved
         # value or 0, then from estimate_rx_dcb() over a trailing window.
         self._rx_dcb_meters = float(rx_dcb_meters)
+        self._rx_dcb_known = bool(rx_dcb_known)   # a saved value from an earlier run
+        self._rx_from_data = False                 # estimated in this run
         self.rx_window_s = rx_window_s
         self.rx_min_span_s = rx_min_span_s
         self.rx_update_s = rx_update_s
@@ -192,6 +196,12 @@ class GNSSTECAnalyzer:
     @property
     def rx_dcb_meters(self):
         return self._rx_dcb_meters
+
+    @property
+    def rx_dcb_calibrated(self):
+        """True once the receiver DCB comes from data: saved from an earlier run or
+        estimated in this one.  Until then VTEC carries the whole receiver bias."""
+        return self._rx_dcb_known or self._rx_from_data
 
     def set_dcb_data(self, dcb_data):
         """Install satellite biases loaded after start; they apply from the next epoch."""
@@ -341,6 +351,10 @@ class GNSSTECAnalyzer:
         b = Σ(a-ā)(c-c̄) / Σ(c-c̄)².  Returns the new bias in metres, or None
         (and keeps the old one) when the window spans too little time or geometry.
         """
+        if not self.dcb_data:
+            # Without satellite biases their spread (sd ~15 TECU of STEC) drives the
+            # scatter and the estimate lands far off; keep the current value.
+            return None
         if len(self._rx_samples) < 2:
             return None
         span = self._rx_samples[-1][0] - self._rx_samples[0][0]
@@ -364,7 +378,10 @@ class GNSSTECAnalyzer:
         if n_epochs < 20 or den < 1e-3 * n_epochs:
             return None
         b = num / den
+        if not math.isfinite(b):
+            return None
         self._rx_dcb_meters = b * denom
+        self._rx_from_data = True
         logger.info(f"Rx DCB estimated: {self._rx_dcb_meters:.3f} m "
                     f"({self._rx_dcb_meters / 0.299792458:.1f} ns, "
                     f"{-b / TECU:+.1f} TECU of STEC) from {n_epochs} epochs over {span / 3600:.1f} h")
@@ -382,8 +399,9 @@ class GNSSTECAnalyzer:
         last_tow = state.get('tow')
         if tow is not None and last_tow is not None:
             dt = tow - last_tow
-            if dt <= 0 or dt > ARC_GAP_S:
+            if dt < 0 or dt > ARC_GAP_S:
                 return True
+            dt = min(max(dt, 1.0), SLIP_DT_CAP_S)
         else:
             dt = 1.0
         for band in ('1', '2'):
@@ -507,6 +525,8 @@ class GNSSTECAnalyzer:
             stec_phase_raw = l_gf / (-denom)
 
             state = self.state[key]
+            if tow is not None and state.get('tow') == tow:
+                continue   # the same epoch again (e.g. 1004 and 1077 in one stream)
             if self._arc_breaks(state, obs, l_gf, tow):
                 if 'n' in state:
                     logger.debug(f"{key}: new arc (slip, lock loss or gap)")
@@ -545,8 +565,10 @@ class GNSSTECAnalyzer:
         return results
 
     def _update_rx_dcb(self, tow, rx_sample, results, denom):
-        """Keep a subsampled window of leveled STEC; re-estimate the receiver DCB
-        every rx_update_s, and re-express this epoch's results if it changed."""
+        """Keep a subsampled window of leveled STEC.  Estimate the receiver DCB as
+        soon as the window spans rx_min_span_s, then every rx_update_s (default a
+        day: hourly refits would follow daytime gradients and step the output), and
+        re-express this epoch's results when it changes."""
         if tow is None or len(rx_sample) < 3:
             return
         if self._last_sample_tow is None or tow - self._last_sample_tow >= self.rx_sample_s \
@@ -557,10 +579,11 @@ class GNSSTECAnalyzer:
                 self._rx_samples.popleft()
             if self._rx_samples and tow < self._rx_samples[0][0]:     # week rollover
                 self._rx_samples = deque([(tow, rx_sample)])
-        if self._last_rx_update_tow is None:
-            self._last_rx_update_tow = tow
-        if tow - self._last_rx_update_tow < self.rx_update_s and tow >= self._last_rx_update_tow:
-            return
+        if self._rx_from_data:
+            if tow - self._last_rx_update_tow < self.rx_update_s and tow >= self._last_rx_update_tow:
+                return
+        elif self._last_sample_tow != tow:
+            return       # until the first estimate, try at each new window sample
         self._last_rx_update_tow = tow
         old = self._rx_dcb_meters
         if self.estimate_rx_dcb() is None:
