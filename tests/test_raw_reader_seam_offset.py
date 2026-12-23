@@ -28,7 +28,7 @@ def _build(root: Path, extra: dict) -> RawBinaryReader:
     day_dir.mkdir(parents=True)
     n = SAMPLE_RATE * 120
     (day_dir / f"{CHUNK_TS}.bin").write_bytes(
-        np.ones(n, dtype=np.complex64).tobytes())
+        np.arange(n, dtype=np.float32).astype(np.complex64).tobytes())
     sidecar = {"sample_rate": SAMPLE_RATE, "file_duration_sec": 120}
     sidecar.update(extra)
     (day_dir / f"{CHUNK_TS}.json").write_text(json.dumps(sidecar))
@@ -43,6 +43,9 @@ class SeamLabelOffsetTests(unittest.TestCase):
             samples, meta = reader.read_minute(CHUNK_TS + 60)
             self.assertEqual(samples.shape, (SAMPLE_RATE * 60,))
             self.assertEqual(meta["seam_label_offset_ns"], 1_500_000)
+            # Unshifted slice: minute 2 starts at sample 60 * 24000.
+            self.assertEqual(samples[0].real, 1_440_000)
+            self.assertEqual(samples[-1].real, 2_879_999)
 
     def test_sidecar_without_key_still_reads(self):
         with tempfile.TemporaryDirectory() as d:
