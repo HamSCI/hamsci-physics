@@ -250,7 +250,7 @@ class RTCM3Adapter:
                 continue
             meas.append({'gnssId': 0, 'svId': prn, 'sigId': sig, 'prMes': pr,
                          'cpMes': cp, 'doMes': 0.0, 'cno': c.get('DF408', c.get('DF403', 0)),
-                         'locktime': c.get('DF407', c.get('DF402', 0)), 'trkStat': 0})
+                         'locktime': c.get('DF407', c.get('DF402', 0)), 'trkStat': 0x03})
         return tow_s, meas
 
     def _from_1004(self, msg):
@@ -266,11 +266,11 @@ class RTCM3Adapter:
             if l1 is not None:
                 meas.append({'gnssId': 0, 'svId': prn, 'sigId': 0, 'prMes': p1,
                              'cpMes': (p1 + l1) / (C / F_L1), 'doMes': 0.0,
-                             'cno': g('DF015') or 0, 'locktime': g('DF013') or 0, 'trkStat': 0})
+                             'cno': g('DF015') or 0, 'locktime': g('DF013') or 0, 'trkStat': 0x03})
             if d2p is not None and d2l is not None:
                 meas.append({'gnssId': 0, 'svId': prn, 'sigId': 3, 'prMes': p1 + d2p,
                              'cpMes': (p1 + d2l) / (C / F_L2), 'doMes': 0.0,
-                             'cno': g('DF020') or 0, 'locktime': g('DF019') or 0, 'trkStat': 0})
+                             'cno': g('DF020') or 0, 'locktime': g('DF019') or 0, 'trkStat': 0x03})
         return tow_s, meas
 
     def _epoch(self, tow_s: float, meas: List[dict]):

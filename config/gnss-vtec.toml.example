@@ -28,6 +28,13 @@ port = 9000                             # GNSS data stream port (UBX or RTCM3)
 protocol = "auto"
 ephemeris_dir = "data/brdc"
 # ephemeris_url = "https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{year}/{doy}/BRDC00WRD_S_{year}{doy}0000_01D_MN.rnx.gz"
+# Satellite code biases (CAS rapid file).  Without them each satellite's slant
+# TEC carries its own bias, up to about +-26 TECU.  The fleet mirror needs no
+# login; without it the service needs an Earthdata netrc at
+# /etc/hamsci-physics/earthdata-netrc.  The receiver's own bias is estimated
+# from the data and saved in rx_dcb_file.
+# bias_mirror_url = "https://wd30.wsprdaemon.org/gnss-products/"
+# rx_dcb_file = "data/dcb/rx_dcb.json"
 save_csv = false
 csv_path = "data/gnss_vtec.csv"
 save_hdf5 = true

@@ -5,6 +5,8 @@ import gzip
 import shutil
 import glob
 import logging
+import netrc
+import zlib
 
 try:
     from hamsci_physics.cddis_auth import get_cddis_session
@@ -13,6 +15,8 @@ except ImportError:
     _HAS_CDDIS_AUTH = False
 
 logger = logging.getLogger(__name__)
+
+FETCH_TIMEOUT_S = 20   # per request; the service runs this off its main loop
 
 class CDDISDownloader:
     def __init__(self, output_dir="data/dcb"):
@@ -34,80 +38,108 @@ class CDDISDownloader:
         doy = target_date.strftime("%j") # Day of Year (001-366)
         return year, doy
 
-    def download_latest_rapid_dcb(self, max_days_ago=10):
+    def download_latest_rapid_dcb(self, max_days_ago=10, mirror_url=None):
         """
-        Downloads the latest available CAS (Multi-GNSS) Rapid Bias file.
-        Searches backwards from 2 days ago up to max_days_ago.
+        Download the latest CAS multi-GNSS rapid bias file; return its unzipped path.
+
+        Searches back from 2 days ago up to max_days_ago.  A fleet mirror serving the
+        same file names flat (mirror_url, default $GNSS_BIAS_MIRROR_URL) is tried
+        first, without credentials; then CDDIS through Earthdata Login.  Only gzip
+        data is kept: CDDIS answers a refused or missing login with its login page
+        and HTTP 200, which stops the search (every day would fail the same way).
         """
+        if mirror_url is None:
+            mirror_url = os.environ.get('GNSS_BIAS_MIRROR_URL') or None
+        if mirror_url:
+            mirror_url = mirror_url.rstrip('/') + '/'
+        cddis_ok = True
+        mirror_ok = bool(mirror_url)
         for days_ago in range(2, max_days_ago + 1):
             year, doy = self.get_doy_date(days_ago=days_ago)
-            # Format found in directory listing: CAS0OPSRAP_20250010000_01D_01D_DCB.BIA.gz
-            # Changed MGX to OPS, and BSX to BIA
             filename = f"CAS0OPSRAP_{year}{doy}0000_01D_01D_DCB.BIA.gz"
-            url = f"{self.base_url}/{year}/{filename}"
-            
-            print(f"Checking for file from {days_ago} days ago: {filename}...")
-            
             local_path = os.path.join(self.output_dir, filename)
-            unzipped_path = local_path.replace(".gz", "")
-
+            unzipped_path = local_path[:-len(".gz")]
             if os.path.exists(unzipped_path):
-                print(f"File {filename} already exists locally.")
+                logger.info(f"Bias file {filename} already here")
                 return unzipped_path
 
-            try:
-                if _HAS_CDDIS_AUTH:
-                    session = get_cddis_session()
-                else:
-                    session = requests.Session()
-                with session:
-                    r = session.get(url, stream=True)
-                    
-                    if r.status_code == 200:
-                        # Check if we got an HTML login page instead of binary
-                        if 'text/html' in r.headers.get('Content-Type', ''):
-                             # This means auth failed or manual redirect needed, but usually requests handles it.
-                             # If we are here, it might be a 404 disguised as 200 login page (unlikely) 
-                             # or we need to debug auth.
-                             print("Response content-type is HTML, likely login page or error.")
-                             print(f"Preview: {r.text[:200]}")
-                             pass
-
-                        # If content length is small (<1KB), it's suspicious for a gz file
-                        if len(r.content) < 1000 and 'text/html' in r.headers.get('Content-Type', ''):
-                             print("File too small/HTML. Skipping.")
-                             continue
-
-                        print(f"Downloading {filename}...")
-                        with open(local_path, 'wb') as f:
-                            for chunk in r.iter_content(chunk_size=8192):
-                                f.write(chunk)
-                        
-                        print("Unzipping...")
-                        try:
-                            with gzip.open(local_path, 'rb') as f_in:
-                                with open(unzipped_path, 'wb') as f_out:
-                                    shutil.copyfileobj(f_in, f_out)
-                            os.remove(local_path)
-                            return unzipped_path
-                        except Exception as e:
-                            print(f"Unzip failed: {e}")
-                            if os.path.exists(local_path): os.remove(local_path)
-                            continue
-
-                    elif r.status_code == 404:
-                        print(f"File not found (404) for DOY {doy}. Trying previous day...")
-                        continue
-                    else:
-                         print(f"Failed with status {r.status_code}. Response: {r.text[:100]}")
-                         continue
-
-            except Exception as e:
-                print(f"Error checking {url}: {e}")
+            if mirror_ok:
+                status = self._fetch(requests.Session(), mirror_url + filename, local_path)
+                if status == 'ok':
+                    got = self._gunzip(local_path, unzipped_path)
+                    if got:
+                        return got
+                elif status == 'error':
+                    mirror_ok = False     # unreachable or stalled: do not wait on it again
+            if not cddis_ok:
                 continue
-                
-        print("Could not find any recent bias files.")
+            try:
+                session = get_cddis_session() if _HAS_CDDIS_AUTH else requests.Session()
+            except (OSError, ValueError, netrc.NetrcParseError) as e:   # absent, unreadable, bad
+                logger.error(f"No usable Earthdata credentials for CDDIS: {e}")
+                cddis_ok = False
+                continue
+            status = self._fetch(session, f"{self.base_url}/{year}/{filename}", local_path)
+            if status == 'ok':
+                got = self._gunzip(local_path, unzipped_path)
+                if got:
+                    return got
+                continue
+            if status == 'error':
+                cddis_ok = False          # unreachable or stalled: stop, retry later
+                continue
+            if status in ('auth', 'not_gzip'):
+                logger.error("CDDIS refused the Earthdata login (HTTP 401, or its login page "
+                             "as HTTP 200); check the netrc and that the account has CDDIS "
+                             "authorized")
+                cddis_ok = False
+        logger.error("Could not find any recent bias files")
         return None
+
+    @staticmethod
+    def _fetch(session, url, local_path):
+        """GET url to local_path.  'ok', 'auth' (401), 'not_gzip' (nothing kept),
+        'missing' (any other status) or 'error'."""
+        try:
+            with session:
+                r = session.get(url, stream=True, timeout=FETCH_TIMEOUT_S)
+                if r.status_code == 401:
+                    return 'auth'
+                if r.status_code != 200:
+                    return 'missing'
+                tmp = local_path + '.part'
+                with open(tmp, 'wb') as f:
+                    for chunk in r.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+        except (requests.exceptions.RequestException, OSError) as e:
+            logger.warning(f"Bias download failed for {url}: {e}")
+            return 'error'
+        with open(tmp, 'rb') as f:
+            magic = f.read(2)
+        if magic != b'\x1f\x8b':
+            os.remove(tmp)
+            return 'not_gzip'
+        os.replace(tmp, local_path)
+        return 'ok'
+
+    @staticmethod
+    def _gunzip(local_path, unzipped_path):
+        """Unzip to a temporary name, then rename: a half-written file never looks done."""
+        tmp = unzipped_path + '.part'
+        try:
+            with gzip.open(local_path, 'rb') as f_in, open(tmp, 'wb') as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            os.replace(tmp, unzipped_path)
+        except (OSError, EOFError, zlib.error) as e:
+            logger.error(f"Unzip failed for {local_path}: {e}")
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            return None
+        finally:
+            if os.path.exists(local_path):
+                os.remove(local_path)
+        return unzipped_path
 
     def parse_biases(self, file_path):
         """
