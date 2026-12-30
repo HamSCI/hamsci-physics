@@ -88,6 +88,22 @@ def _handle_validate(args):
 
 
 
+def _package_station(config, callsign, grid):
+    """What a GRAPE package says about its station, PSWS ids included.
+
+    The PSWS ids name the package's directory and fill its ``uuid_str``.  Until
+    2026-12-30 nothing passed them here, so every station's packages read
+    ``<CALL>_1`` whatever its configuration said.  An unset id leaves the
+    packager's fallback.
+    """
+    from .grape import psws_identity
+    from .grape.packager import StationConfig
+    ids = {'psws_station_id': psws_identity.station_id(config),
+           'psws_instrument_id': psws_identity.instrument_id(config)}
+    return StationConfig(callsign=callsign, grid_square=grid,
+                         **{k: v for k, v in ids.items() if v})
+
+
 def _station_identity(config, config_path) -> tuple:
     """``station.callsign`` and ``station.grid_square``, or refuse to run.
 
@@ -362,6 +378,8 @@ def build_parser() -> argparse.ArgumentParser:
     grape_package_parser.add_argument('--date', help='Date to package (default: yesterday)')
     grape_package_parser.add_argument('--callsign', required=True, help='Station callsign')
     grape_package_parser.add_argument('--grid', required=True, help='Grid square')
+    grape_package_parser.add_argument('--config', default=DEFAULT_CONFIG,
+                                      help='Config file with the PSWS station and instrument ids')
     grape_package_parser.add_argument('--debug', '-d', action='store_true', help='Enable DEBUG logging')
     
     # GRAPE status
@@ -459,7 +477,7 @@ def main():
                 sys.exit(_grape_daily_driver(resolve_date(None), data_root,
                                              Path(args.config), args.debug))
             from .grape.decimation_pipeline import DecimationPipeline
-            from .grape.packager import DailyDRFPackager, StationConfig, STANDARD_CHANNELS
+            from .grape.packager import DailyDRFPackager, STANDARD_CHANNELS
             import toml
             import os
             import json as _json
@@ -551,7 +569,7 @@ def main():
             # === Stage 2: Package into Digital RF ===
             print(f"\n━━━ Stage 2: Package ━━━")
             try:
-                station_config = StationConfig(callsign=callsign, grid_square=grid)
+                station_config = _package_station(config, callsign, grid)
                 packager = DailyDRFPackager(data_root=data_root, station_config=station_config)
                 packager.package_day(date_str)
                 print(f"   ✅ Package complete")
@@ -756,13 +774,17 @@ def main():
                 gen.generate_daily(date_str)
                 
         elif args.grape_command == 'package':
-            from .grape.packager import DailyDRFPackager, StationConfig
+            from .grape.packager import DailyDRFPackager
             
             date_str = resolve_date(args.date)
-            station_config = StationConfig(
-                callsign=args.callsign,
-                grid_square=args.grid
-            )
+            # Without a config file the package carries the packager's own
+            # fallback ids, <CALL>_1 and 1.
+            config_path = Path(args.config)
+            config = {}
+            if config_path.exists():
+                import toml
+                config = toml.loads(config_path.read_text())
+            station_config = _package_station(config, args.callsign, args.grid)
             packager = DailyDRFPackager(
                 data_root=data_root,
                 station_config=station_config

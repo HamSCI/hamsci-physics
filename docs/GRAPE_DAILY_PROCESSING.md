@@ -152,6 +152,10 @@ hamsci-physics grape spectrogram --channel "SHARED 10000" --date 2026-01-02
 hamsci-physics grape package --date 2026-01-02 --callsign AC0G --grid EM28
 ```
 
+The package carries the PSWS station and instrument ids from `/etc/hamsci-physics/config.toml`
+(`--config` names another file): directory `GRAPE@S000170_171`, `uuid_str` S000170.  Packages
+made before this fix read `GRAPE@AC0G_1_1` and `AC0G_1` whatever the configuration said.
+
 ## Preflight Check
 
 Before relying on uploads, prove the PSWS login with the machine's key:
